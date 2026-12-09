@@ -77,23 +77,26 @@ We benchmarked 6 strategies across DMD 2.114 (`-O -inline`) and LDC 1.43 (`-O2`)
 
 ### Front-End Scaling Sweeps (DMD 2.114 `-o-`, Before vs. After Issue #1 Optimizations)
 
-| Workload | `manual` | `extract.d` *(v2)* | **`extract.d` *(v3)*** | Improvement |
+| Workload | `manual` | Before (`b26b0dd` / `dc8a8c7` rw) | **Current `extract.d`** | Improvement |
 |---|---:|---:|---:|---:|
-| 16 roots (13 structs ea.), 52 names/root (832 lookups) | 0.05 s / 35 MB | 0.31 s / 218 MB | **0.22 s / 177 MB** | 1.4× faster · −19% RAM |
-| 16 chains of 32 nested structs, all 128 names/root | 0.14 s / 80 MB | 1.36 s / 864 MB | **0.74 s / 537 MB** | **1.8× faster · −38% RAM** |
-| 4 flat structs of 2,048 `float` fields, 64 lookups/root | 3.19 s / 4,184 MB | 6.90 s / 9,251 MB | **3.87 s / 4,630 MB** | **1.8× faster · −50% RAM (−4.6 GB)** |
-| 256 thin roots over 1 shared tree, 52 names/root (13,312 lookups) | 0.08 s / 46 MB | 2.92 s / 1,704 MB | **1.15 s / 747 MB** | **2.5× faster · −56% RAM (−957 MB)** |
-| 256 archetypes × 12 of 64 components, 48 names/root (12,288 lookups) | 0.12 s / 91 MB | 2.76 s / 1,675 MB | **1.27 s / 882 MB** | **2.2× faster · −47% RAM (−793 MB)** |
-| 256 archetypes × 12 component types (`Extract!Comp`) | 0.12 s / 88 MB | 1.02 s / 668 MB | **0.73 s / 507 MB** | **1.4× faster · −24% RAM** |
+| 16 roots (13 structs ea.), 52 names/root (832 lookups) | 0.05 s / 35 MB | 0.31 s / 218 MB | **0.23 s / 182 MB** | 1.4× faster · −17% RAM |
+| 16 chains of 32 nested structs, all 128 names/root | 0.14 s / 80 MB | 1.36 s / 864 MB | **0.77 s / 552 MB** | **1.8× faster · −36% RAM** |
+| 4 flat structs of 2,048 `float` fields, 64 lookups/root | 3.14 s / 4,184 MB | 6.90 s / 9,251 MB | **4.15 s / 4,685 MB** | **1.7× faster · −49% RAM (−4.6 GB)** |
+| 256 thin roots over 1 shared tree, 52 names/root (13,312 reads) | 0.08 s / 47 MB | 2.92 s / 1,704 MB | **1.18 s / 709 MB** | **2.5× faster · −58% RAM (−995 MB)** |
+| 256 thin roots, 8 reads + 1 write/fn (3,328 writes) | 0.12 s / 71 MB | 4.00 s / 2,248 MB | **1.56 s / 997 MB** | **2.6× faster · −56% RAM (−1.25 GB)** |
+| 256 archetypes × 12 of 64 components, 48 names/root (12,288 reads) | 0.12 s / 92 MB | 2.76 s / 1,675 MB | **1.33 s / 860 MB** | **2.1× faster · −49% RAM (−815 MB)** |
+| 256 archetypes × 12 fns, 8 reads + 1 write/fn (3,072 writes) | 0.16 s / 111 MB | 3.76 s / 2,204 MB | **1.69 s / 1,126 MB** | **2.2× faster · −49% RAM (−1.08 GB)** |
+| 256 archetypes × 12 component types (`Extract!Comp`) | 0.12 s / 88 MB | 1.02 s / 668 MB | **0.82 s / 538 MB** | **1.2× faster · −19% RAM** |
 
 ### Key Compiler Lessons
 1. **Immediately-invoked `enum` lambdas (`enum X = () { ... }();`) eliminate CTFE symbol bloat:** Unlike CTFE function templates (which DMD and LDC emit into `.o` files), `enum` lambdas produce zero object-file symbols and work cleanly under `-betterC`.
-2. **Pre-ranked `NameScope!U` / `TypeScope!U` structs eliminate per-lookup CTFE:** Ranking `RelIndex!U` once per unqualified root into `enum n_<name> = "obj.path";` / `enum t_<mangle> = "obj.path";` lets `__traits(hasMember)` / `__traits(getMember)` resolve every successful lookup in O(1) via the compiler's own symbol table—zero `resolveName` templates and zero CTFE per lookup.
-3. **Iterate `static foreach (i, alias f; T.tupleof)` instead of `T.tupleof[i]`:** Indexing `T.tupleof[i]` rebuilds the field tuple on every access (O(fields²)); switching to `alias f` plus preallocated CTFE arrays cut 2,048-field compile RAM overhead by 12×.
-4. **Never put `Visited...` on acyclic value structs:** Value structs/unions cannot form cycles in D. Keeping `Visited` empty until crossing a pointer/class/interface preserves 100% index sharing for shared components (`Transform`, `Position`, `Vec3`) across all archetypes.
-5. **Single-line string mixins beat recursive no-mixin accessors:** `mixin("obj" ~ path)` produces half the symbols, 33% smaller `.o` files, and 3.7× faster DMD compiles at N=250 than recursive `followPath!(i0, i1, i2)`.
-6. **Use `ldc2 --linkonce-templates` on large LDC builds:** Without it, LDC emits every instantiated `Extract` wrapper into `.o` even when fully inlined (`ecs256_48` with 12,288 lookups: `5,043 KB` `.o`, `7.14 s`). Passing `--linkonce-templates` eliminates all 12,288 wrappers before writing `.o`—matching `manual`'s exact `995.8 KB` `.o` (`0` `Extract` symbols) and cutting build time to `4.47 s`.
-7. **Runtime overhead is 0% when optimized:** A 20.5M-update hot loop matches `manual` identically on LDC `-O2` (`20.39 ms` vs `20.40 ms`) and DMD `-O -inline` (`30.53 ms` vs `30.48 ms`), and LDC `-O0` honors `pragma(inline, true)` (`alwaysinline`).
+2. **Pre-ranked `NameScope!U` / `TypeScope!U` structs eliminate per-lookup CTFE:** Ranking `RelIndex!U` once per unqualified root using a single unified O(1)-sampled open-addressing hash table (identical in normal D and `-betterC`, zero `core.internal.newaa` dependency) into `enum n_<name> = "obj.path";` / `enum t_<mangle> = "obj.path";` lets `__traits(hasMember)` / `__traits(getMember)` resolve every successful lookup in O(1) via the compiler's own symbol table—zero `resolveName` templates and zero CTFE per lookup.
+3. **Split 0-arg and constrained N-arg `Extract` overloads for fast assignments:** D's property-assignment rewrite speculatively probes `Extract!"f"(e, v)` on every `e.Extract!"f" = v`. Constraining the N-arg call-forwarding overload on `hasAnyCallable!T && mayBeCallableName!(T, name)` short-circuits plain data fields without instantiating the N-arg overload or running `resolveCall`, making writes as fast as reads while preserving `@property` setter rewrites (`co.Extract!"doubled" = 100`) and rejecting invalid `x.Extract!"id"(3)` calls.
+4. **Iterate `static foreach (i, alias f; T.tupleof)` instead of `T.tupleof[i]`:** Indexing `T.tupleof[i]` rebuilds the field tuple on every access (O(fields²)); switching to `alias f` plus preallocated CTFE arrays cut 2,048-field compile RAM overhead by ~10×.
+5. **Never put `Visited...` on acyclic value structs:** Value structs/unions cannot form cycles in D. Keeping `Visited` empty until crossing a pointer/class/interface preserves 100% index sharing for shared components (`Transform`, `Position`, `Vec3`) across all archetypes.
+6. **Single-line string mixins beat recursive no-mixin accessors:** `mixin("obj" ~ path)` produces half the symbols, 33% smaller `.o` files, and 3.7× faster DMD compiles at N=250 than recursive `followPath!(i0, i1, i2)`.
+7. **Use `ldc2 --linkonce-templates` on large LDC builds:** Without it, LDC emits every instantiated `Extract` wrapper into `.o` even when fully inlined (`ecs256_48` with 12,288 lookups: `5,043 KB` `.o`, `7.14 s`). Passing `--linkonce-templates` eliminates all 12,288 wrappers before writing `.o`—matching `manual`'s exact `995.8 KB` `.o` (`0` `Extract` symbols) and cutting build time to `4.47 s`.
+8. **Runtime overhead is 0% when optimized:** A 20.5M-update hot loop matches `manual` identically on LDC `-O2` (`20.39 ms` vs `20.40 ms`) and DMD `-O -inline` (`30.53 ms` vs `30.48 ms`), and LDC `-O0` honors `pragma(inline, true)` (`alwaysinline`).
 
 ---
 

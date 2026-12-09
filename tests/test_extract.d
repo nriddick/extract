@@ -1157,6 +1157,34 @@ void testIssue1Behaviors()
     ClassTie ct = ClassTie(new EntityDerived(), WrapId(999));
     assert(ct.Extract!"id" == 999);
     static assert(extractPath!(ClassTie, "id") == ".w.id");
+
+    // --- Follow-up Item 1: Callable data fields (fn ptr, delegate, opCall functor) + field writes ---
+    static int dblFn(int x) @safe pure nothrow @nogc { return x * 2; }
+    static struct Adder { int bias = 10; int opCall(int x) const @safe pure nothrow @nogc { return bias + x; } }
+    static struct CallableHolder
+    {
+        int function(int) @safe pure nothrow @nogc fp;
+        int delegate(int) @safe pure nothrow @nogc dg;
+        Adder adder;
+        int plainField = 5;
+    }
+    static struct OuterCallable { CallableHolder ch; }
+
+    int factor = 3;
+    OuterCallable oc;
+    oc.ch.fp = &dblFn;
+    oc.ch.dg = (int x) @safe pure nothrow @nogc => x * factor;
+    assert(oc.Extract!"fp"(7) == 14);
+    assert(oc.Extract!"dg"(7) == 21);
+    assert(oc.Extract!"adder"(7) == 17);
+    // Plain data field on a struct that also has callables: LHS write works, call syntax rejected!
+    oc.Extract!"plainField" = 99;
+    assert(oc.ch.plainField == 99);
+    static assert(!__traits(compiles, oc.Extract!"plainField"(123)));
+    static assert(!hasExtract!(OuterCallable, "plainField", int));
+    static assert(hasExtract!(OuterCallable, "fp", int));
+    static assert(hasExtract!(OuterCallable, "dg", int));
+    static assert(hasExtract!(OuterCallable, "adder", int));
 }
 
 // ===========================================================================

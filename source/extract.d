@@ -31,27 +31,19 @@ module extract;
 // Public API
 // ---------------------------------------------------------------------------
 
-/// Extract a member by name (field, property, 0-arg method, alias, enum),
-/// or invoke a callable member by name forwarding `args`.
+/// Extract a member by name (field, property, 0-arg method, alias, enum).
+/// Returns by `ref` when the resolved target is an lvalue (supporting LHS assignment,
+/// compound assignment, `&addr`, etc.).
 pragma(inline, true)
-auto ref Extract(string name, T, Args...)(auto ref T obj, auto ref Args args)
+auto ref Extract(string name, T)(auto ref T obj)
 {
     static if (isRowRef!T)
     {
         alias RowT = CopyQuals!(T, FastUnqual!T.__ExtractRowType);
-        static if (Args.length == 0)
-        {
-            enum expr = resolveNameExpr!(RowT, name);
-            return mixin(rewriteRowExpr!(FastUnqual!T.__ExtractRowType)(expr));
-        }
-        else
-        {
-            enum bool[Args.length] argIsRef = collectIsRef!args;
-            enum hit = resolveCall!(RowT, name, argIsRef, Args);
-            return mixin(rewriteRowExpr!(FastUnqual!T.__ExtractRowType)(hit.expr) ~ "(" ~ forwardArgList!(argIsRef) ~ ")");
-        }
+        enum expr = resolveNameExpr!(RowT, name);
+        return mixin(rewriteRowExpr!(FastUnqual!T.__ExtractRowType)(expr));
     }
-    else static if (Args.length == 0)
+    else
     {
         alias Root = TargetRoot!T;
         static if (!is(Root == void) && !RelIndex!Root.anyOpDispatch &&
@@ -64,6 +56,25 @@ auto ref Extract(string name, T, Args...)(auto ref T obj, auto ref Args args)
             enum hit = resolveName!(T, name);
             return mixin(hit.expr);
         }
+    }
+}
+
+/// Invoke a callable member (method, template method, `@property` setter, delegate/function
+/// pointer field, or functor with `opCall`) by name, forwarding `args`.
+///
+/// Constrained on `hasAnyCallable!T && mayBeCallableName!(T, name)` so D's property-assignment
+/// rewrite on plain data fields (`e.Extract!"pos" = v`) short-circuits without instantiating
+/// this overload or running `resolveCall`.
+pragma(inline, true)
+auto ref Extract(string name, T, Args...)(auto ref T obj, auto ref Args args)
+if (Args.length > 0 && hasAnyCallable!T && mayBeCallableName!(T, name))
+{
+    static if (isRowRef!T)
+    {
+        alias RowT = CopyQuals!(T, FastUnqual!T.__ExtractRowType);
+        enum bool[Args.length] argIsRef = collectIsRef!args;
+        enum hit = resolveCall!(RowT, name, argIsRef, Args);
+        return mixin(rewriteRowExpr!(FastUnqual!T.__ExtractRowType)(hit.expr) ~ "(" ~ forwardArgList!(argIsRef) ~ ")");
     }
     else
     {
@@ -151,7 +162,7 @@ private template isNullableHop(U)
     enum bool isNullableHop = is(UU == class) || is(UU == interface) || is(UU == P*, P);
 }
 
-private void appendUniqueStr(ref string[] arr, string val)
+private void appendUniqueStr()(ref string[] arr, string val)
 {
     if (__ctfe)
     {
@@ -164,7 +175,7 @@ private void appendUniqueStr(ref string[] arr, string val)
 
 /// Extract every strictly dereferenced prefix of `expr` in evaluation order
 /// (e.g. `"obj.p.deep"` -> `["obj", "obj.p"]`, `"(*obj.p)"` -> `["obj", "obj.p"]`).
-private string[] extractDerefedPrefixes(string expr)
+private string[] extractDerefedPrefixes()(string expr)
 {
     if (__ctfe)
     {
@@ -473,12 +484,8 @@ bool tryApply(alias fn, T, Args...)(auto ref T obj, auto ref Args args)
 /// Compile-time check: can `Apply!fn(obj, args)` resolve unambiguously for `T`?
 template hasApply(T, alias fn, Args...)
 {
-    private static bool _check()
-    {
-        enum bool[Args.length] noRef = false;
-        return checkApply!(T, fn, noRef, Args);
-    }
-    enum bool hasApply = _check();
+    private enum bool[Args.length] _noRef = false;
+    enum bool hasApply = checkApply!(T, fn, _noRef, Args);
 }
 
 /// Zero-import UDA predicate adapter: `entity.Extract!(byUDA!MyTag)`.
@@ -526,12 +533,13 @@ template hasExtract(T, string name, Args...)
     }
     else
     {
-        private static bool _check()
+        static if (!hasAnyCallable!T || !mayBeCallableName!(T, name))
+            enum bool hasExtract = false;
+        else
         {
-            enum bool[Args.length] noRef = false;
-            return bestHits(queryCallResult!(T, name, noRef, Args).callable).length == 1;
+            private enum bool[Args.length] _noRef = false;
+            enum bool hasExtract = bestHits(queryCallResult!(T, name, _noRef, Args).callable).length == 1;
         }
-        enum bool hasExtract = _check();
     }
 }
 
@@ -730,11 +738,61 @@ private enum bool isZeroArgMember(U, string name) =
         __traits(compiles, (ref U _u) { __traits(getMember, _u, name)(); })
     );
 
+/// Compile-time check: is non-field member `mname` on `U` publicly callable
+/// (method, overloaded method, `@property` setter/getter, template method, or static callable)?
+private template isCallableMember(U, string mname)
+{
+    static if (__traits(hasMember, U, mname) && !is(__traits(getMember, U, mname)))
+    {
+        static if (__traits(compiles, __traits(getOverloads, U, mname, true)) &&
+                   __traits(getOverloads, U, mname, true).length > 0)
+        {
+            enum bool isCallableMember = () {
+                static foreach (ov; __traits(getOverloads, U, mname, true))
+                {
+                    static if (__traits(compiles, __traits(getVisibility, ov)))
+                    {
+                        static if (__traits(getVisibility, ov) == "public" ||
+                                   __traits(getVisibility, ov) == "export")
+                            return true;
+                    }
+                    else
+                        return true;
+                }
+                return false;
+            }();
+        }
+        else static if (__traits(compiles, __traits(getVisibility, __traits(getMember, U, mname))) &&
+                        __traits(getVisibility, __traits(getMember, U, mname)) != "public" &&
+                        __traits(getVisibility, __traits(getMember, U, mname)) != "export")
+        {
+            enum bool isCallableMember = false;
+        }
+        else static if (__traits(compiles, __traits(isTemplate, __traits(getMember, U, mname))) &&
+                        __traits(isTemplate, __traits(getMember, U, mname)))
+        {
+            enum bool isCallableMember = true;
+        }
+        else static if (__traits(compiles, isSingleType!(typeof(__traits(getMember, U, mname)))) &&
+                        isSingleType!(typeof(__traits(getMember, U, mname))))
+        {
+            alias MT = FastUnqual!(typeof(__traits(getMember, U, mname)));
+            enum bool isCallableMember = is(MT == delegate) ||
+                                         (is(MT == _FP*, _FP) && is(_FP == function)) ||
+                                         (isAggregate!MT && __traits(hasMember, MT, "opCall"));
+        }
+        else
+            enum bool isCallableMember = false;
+    }
+    else
+        enum bool isCallableMember = false;
+}
+
 // ---------------------------------------------------------------------------
 // Shared CTFE Helpers (single copy for whole compilation; `-betterC` guarded)
 // ---------------------------------------------------------------------------
 
-private bool containsName(const(string)[] list, string name)
+private bool containsName()(const(string)[] list, string name)
 {
     if (__ctfe)
     {
@@ -745,7 +803,7 @@ private bool containsName(const(string)[] list, string name)
     return false;
 }
 
-private string sizeToStr(size_t n)
+private string sizeToStr()(size_t n)
 {
     if (__ctfe)
     {
@@ -757,7 +815,10 @@ private string sizeToStr(size_t n)
             buf[--i] = cast(char)('0' + (n % 10));
             n /= 10;
         }
-        return buf[i .. $].idup;
+        char[] res;
+        res.length = buf.length - i;
+        res[] = buf[i .. $];
+        return cast(string) res;
     }
     return null;
 }
@@ -926,7 +987,9 @@ private struct TypeIndex
 {
     IndexEntry[] entries;
     ContainerEntry[] containers;
+    string[] callableNames;
     bool anyOpDispatch;
+    bool anyCallable;
 }
 
 private struct IndexBuilder
@@ -935,7 +998,10 @@ private struct IndexBuilder
     size_t entryLen;
     ContainerEntry[] containers;
     size_t contLen;
+    string[] callableNames;
+    size_t callLen;
     bool anyOpDispatch;
+    bool anyCallable;
 }
 
 private void pushEntry(ref IndexBuilder b, IndexEntry e)
@@ -958,6 +1024,19 @@ private void pushContainer(ref IndexBuilder b, ContainerEntry c)
     }
 }
 
+private void pushCallableName()(ref IndexBuilder b, string name)
+{
+    if (__ctfe)
+    {
+        b.anyCallable = true;
+        foreach (i; 0 .. b.callLen)
+            if (b.callableNames[i] == name) return;
+        if (b.callLen == b.callableNames.length)
+            b.callableNames.length = b.callableNames.length == 0 ? 8 : b.callableNames.length * 2;
+        b.callableNames[b.callLen++] = name;
+    }
+}
+
 private string entryDisplay(const(IndexEntry) e)
 {
     return e.display.length > 0 ? e.display : e.expr;
@@ -970,7 +1049,7 @@ private string containerDisplay(const(ContainerEntry) c)
 
 /// Derive the owning container relative expression for an `EntryKind.field` entry
 /// on demand (e.g. `".a.b.pos"` -> `".a.b"`, `".pos"` -> `""`, `"upcastBase!1($).x"` -> `"upcastBase!1($)"`).
-private string entryOwnerExpr(string relExpr)
+private string entryOwnerExpr()(string relExpr)
 {
     if (__ctfe)
     {
@@ -996,7 +1075,13 @@ private void mergeChildIndex(
 {
     if (__ctfe)
     {
-        if (sub.anyOpDispatch) b.anyOpDispatch = true;
+        if (sub.anyOpDispatch) { b.anyOpDispatch = true; b.anyCallable = true; }
+        if (sub.anyCallable)
+        {
+            b.anyCallable = true;
+            foreach (cn; sub.callableNames)
+                pushCallableName(b, cn);
+        }
         immutable bool customDisp = (stepDisp.length > 0);
         string effStepDisp = customDisp ? stepDisp : stepExpr;
 
@@ -1072,6 +1157,7 @@ private template RelIndex(U, Visited...)
             enum bool selfOpDisp = __traits(hasMember, U, "opDispatch");
             pushContainer(b, ContainerEntry("", null, 0, selfOpDisp));
             b.anyOpDispatch = selfOpDisp;
+            b.anyCallable = selfOpDisp;
 
             enum bool isClassU = is(U == class);
             enum bool _hasAliasThisU = __traits(compiles, __traits(getAliasThis, U)) &&
@@ -1119,6 +1205,8 @@ private template RelIndex(U, Visited...)
                                 1, // subtype projection beats ordinary fields (depth 2)
                                 foundIdx >= 0 ? EntryKind.field : EntryKind.aliasThisVal
                             ));
+                            static if (isCallableMember!(U, atName))
+                                pushCallableName(b, atName);
 
                             static if (is(UAT == struct) || is(UAT == union))
                             {
@@ -1256,6 +1344,8 @@ private template RelIndex(U, Visited...)
 
                             static if (is(UF == struct) || is(UF == union))
                             {
+                                static if (__traits(hasMember, UF, "opCall"))
+                                    pushCallableName(b, fname);
                                 static if (Visited.length == 0)
                                     mergeChildIndex(b, RelIndex!UF, stepExpr, stepDisp, 2, 2);
                                 else static if (!containsType!(UF, U, Visited))
@@ -1263,26 +1353,37 @@ private template RelIndex(U, Visited...)
                             }
                             else static if (is(UF == class) || is(UF == interface))
                             {
+                                static if (__traits(hasMember, UF, "opCall"))
+                                    pushCallableName(b, fname);
                                 static if (!containsType!(UF, U, Visited))
                                     mergeChildIndex(b, RelIndex!(UF, U, Visited), stepExpr, stepDisp, 3, 3);
                             }
-                            else static if (is(UF == _P*, _P) && (is(_P == struct) || is(_P == union) || is(_P == class) || is(_P == interface)))
+                            else static if (is(UF == _P*, _P))
                             {
-                                alias PT = FastUnqual!_P;
-                                static if (!containsType!(PT, U, Visited))
+                                static if (is(_P == function))
+                                    pushCallableName(b, fname);
+                                else static if (is(_P == struct) || is(_P == union) || is(_P == class) || is(_P == interface))
                                 {
-                                    pushEntry(b, IndexEntry(
-                                        "",
-                                        PT.mangleof,
-                                        "(*" ~ combineExpr("$", stepExpr) ~ ")",
-                                        stepDisp.length > 0 ? ("(*" ~ combineDisp("$", stepDisp) ~ ")") : null,
-                                        -1,
-                                        -1,
-                                        3,
-                                        EntryKind.ptrDeref
-                                    ));
-                                    mergeChildIndex(b, RelIndex!(PT, U, Visited), stepExpr, stepDisp, 3, 3);
+                                    alias PT = FastUnqual!_P;
+                                    static if (!containsType!(PT, U, Visited))
+                                    {
+                                        pushEntry(b, IndexEntry(
+                                            "",
+                                            PT.mangleof,
+                                            "(*" ~ combineExpr("$", stepExpr) ~ ")",
+                                            stepDisp.length > 0 ? ("(*" ~ combineDisp("$", stepDisp) ~ ")") : null,
+                                            -1,
+                                            -1,
+                                            3,
+                                            EntryKind.ptrDeref
+                                        ));
+                                        mergeChildIndex(b, RelIndex!(PT, U, Visited), stepExpr, stepDisp, 3, 3);
+                                    }
                                 }
+                            }
+                            else static if (is(UF == delegate))
+                            {
+                                pushCallableName(b, fname);
                             }
                         }
                         else if (!viaAliasThis)
@@ -1300,6 +1401,8 @@ private template RelIndex(U, Visited...)
 
                             static if (is(UF == struct) || is(UF == union))
                             {
+                                static if (__traits(hasMember, UF, "opCall"))
+                                    pushCallableName(b, fname);
                                 static if (Visited.length == 0)
                                     mergeChildIndex(b, RelIndex!UF, stepExpr, stepDisp, 2, 2);
                                 else static if (!containsType!(UF, U, Visited))
@@ -1307,26 +1410,37 @@ private template RelIndex(U, Visited...)
                             }
                             else static if (is(UF == class) || is(UF == interface))
                             {
+                                static if (__traits(hasMember, UF, "opCall"))
+                                    pushCallableName(b, fname);
                                 static if (!containsType!(UF, U, Visited))
                                     mergeChildIndex(b, RelIndex!(UF, U, Visited), stepExpr, stepDisp, 3, 3);
                             }
-                            else static if (is(UF == _P*, _P) && (is(_P == struct) || is(_P == union) || is(_P == class) || is(_P == interface)))
+                            else static if (is(UF == _P*, _P))
                             {
-                                alias PT = FastUnqual!_P;
-                                static if (!containsType!(PT, U, Visited))
+                                static if (is(_P == function))
+                                    pushCallableName(b, fname);
+                                else static if (is(_P == struct) || is(_P == union) || is(_P == class) || is(_P == interface))
                                 {
-                                    pushEntry(b, IndexEntry(
-                                        "",
-                                        PT.mangleof,
-                                        "(*" ~ combineExpr("$", stepExpr) ~ ")",
-                                        stepDisp.length > 0 ? ("(*" ~ combineDisp("$", stepDisp) ~ ")") : null,
-                                        -1,
-                                        -1,
-                                        3,
-                                        EntryKind.ptrDeref
-                                    ));
-                                    mergeChildIndex(b, RelIndex!(PT, U, Visited), stepExpr, stepDisp, 3, 3);
+                                    alias PT = FastUnqual!_P;
+                                    static if (!containsType!(PT, U, Visited))
+                                    {
+                                        pushEntry(b, IndexEntry(
+                                            "",
+                                            PT.mangleof,
+                                            "(*" ~ combineExpr("$", stepExpr) ~ ")",
+                                            stepDisp.length > 0 ? ("(*" ~ combineDisp("$", stepDisp) ~ ")") : null,
+                                            -1,
+                                            -1,
+                                            3,
+                                            EntryKind.ptrDeref
+                                        ));
+                                        mergeChildIndex(b, RelIndex!(PT, U, Visited), stepExpr, stepDisp, 3, 3);
+                                    }
                                 }
+                            }
+                            else static if (is(UF == delegate))
+                            {
+                                pushCallableName(b, fname);
                             }
                         }
                     }
@@ -1336,8 +1450,9 @@ private template RelIndex(U, Visited...)
                     }
                 }}
 
-                // 3. Extra 0-arg non-field members on U (methods, @property, aliases, enums, static vars).
-                // Pure compile-time gate: ZERO `isZeroArgMember` instantiations on pure-data ECS structs!
+                // 3. Extra 0-arg non-field members on U (methods, @property, aliases, enums, static vars)
+                //    plus callable member tracking for `CallScope!U`.
+                // Pure compile-time gate: ZERO instantiations on pure-data ECS structs!
                 static if (baseSteps == 0 && _hasExtraMembersU)
                 {
                     static foreach (mname; __traits(allMembers, U))
@@ -1349,6 +1464,8 @@ private template RelIndex(U, Visited...)
                             if (!containsName(seenFields, mname) && !containsName(aliasThisNames, mname) &&
                                 !containsName(hiddenNames, mname))
                             {
+                                static if (isCallableMember!(U, mname))
+                                    pushCallableName(b, mname);
                                 static if (isZeroArgMember!(U, mname))
                                 {
                                     pushEntry(b, IndexEntry(
@@ -1368,17 +1485,23 @@ private template RelIndex(U, Visited...)
                 }
             }}
 
-            return TypeIndex(b.entries[0 .. b.entryLen], b.containers[0 .. b.contLen], b.anyOpDispatch);
+            return TypeIndex(
+                b.entries[0 .. b.entryLen],
+                b.containers[0 .. b.contLen],
+                b.callLen > 0 ? b.callableNames[0 .. b.callLen] : null,
+                b.anyOpDispatch,
+                b.anyCallable
+            );
         }
         return TypeIndex.init;
     }();
 }
 
 // ---------------------------------------------------------------------------
-// Pre-Ranked Compiler-Table Scopes (`NameScope!U`, `TypeScope!U`)
+// Pre-Ranked Compiler-Table Scopes (`NameScope!U`, `TypeScope!U`, `CallScope!U`)
 // ---------------------------------------------------------------------------
 
-private bool isIdentStr(string s)
+private bool isIdentStr()(string s)
 {
     if (__ctfe)
     {
@@ -1394,10 +1517,11 @@ private bool isIdentStr(string s)
     return false;
 }
 
-/// Rank all entries in `entries` once per type (O(N) native CTFE AA in normal D;
-/// O(N) open-addressing FNV-1a in `-betterC`) and emit `enum n_<key>="...";` /
+/// Rank all entries in `entries` once per type using one unified O(N) open-addressing
+/// table (identical in normal D and `-betterC`, zero `core.internal.newaa` dependency,
+/// O(1) sampled key hash with zero per-char CTFE loops) and emit `enum n_<key>="...";` /
 /// `enum t_<mangle>="...";` declarations into a single pre-sized buffer.
-private string buildScopeCode(const(IndexEntry)[] entries, bool byType)
+private string buildScopeCode()(const(IndexEntry)[] entries, bool byType)
 {
     if (__ctfe)
     {
@@ -1415,79 +1539,57 @@ private string buildScopeCode(const(IndexEntry)[] entries, bool byType)
         slots.length = entries.length;
         size_t nSlots = 0;
 
-        version (D_BetterC)
-        {
-            size_t cap = 16;
-            while (cap < entries.length * 2) cap *= 2;
-            size_t mask = cap - 1;
-            int[] table;
-            table.length = cap; // 0 = empty, stored as (slotIdx + 1)
+        size_t cap = 16;
+        while (cap < entries.length * 2) cap *= 2;
+        size_t mask = cap - 1;
+        int[] table;
+        table.length = cap; // 0 = empty, stored as (slotIdx + 1)
 
-            foreach (e; entries)
-            {
-                int d = byType ? e.typeDepth : e.nameDepth;
-                if (d < 0) continue;
-                string key = byType ? e.unqualMangle : e.name;
-                if (key.length == 0) continue;
-                uint h = 2166136261u;
-                foreach (ubyte ch; cast(const(ubyte)[]) key)
-                    h = (h ^ ch) * 16777619u;
-                size_t bi = h & mask;
-                int found = -1;
-                while (table[bi] != 0)
-                {
-                    int si = table[bi] - 1;
-                    if (slots[si].key == key) { found = si; break; }
-                    bi = (bi + 1) & mask;
-                }
-                if (found < 0)
-                {
-                    slots[nSlots] = RankSlot(key, e.expr, d, 1);
-                    table[bi] = cast(int)(nSlots + 1);
-                    nSlots++;
-                }
-                else
-                {
-                    if (d < slots[found].bestDepth)
-                    {
-                        slots[found].bestDepth = d;
-                        slots[found].bestRel = e.expr;
-                        slots[found].count = 1;
-                    }
-                    else if (d == slots[found].bestDepth && e.expr != slots[found].bestRel)
-                    {
-                        slots[found].count++;
-                    }
-                }
-            }
-        }
-        else
+        foreach (e; entries)
         {
-            size_t[string] map;
-            foreach (e; entries)
+            int d = byType ? e.typeDepth : e.nameDepth;
+            if (d < 0) continue;
+            string key = byType ? e.unqualMangle : e.name;
+            size_t klen = key.length;
+            if (klen == 0) continue;
+
+            // O(1) sampled key hash + fmix32 finalizer (zero per-character CTFE loop!)
+            uint h = cast(uint) klen;
+            h ^= (cast(uint) cast(ubyte) key[0]) << 5;
+            h ^= (cast(uint) cast(ubyte) key[klen - 1]) << 11;
+            h ^= (cast(uint) cast(ubyte) key[klen >> 1]) << 17;
+            h ^= (cast(uint) cast(ubyte) key[klen >> 2]) << 23;
+            h ^= h >> 16;
+            h *= 0x85ebca6bu;
+            h ^= h >> 13;
+            h *= 0xc2b2ae35u;
+            h ^= h >> 16;
+
+            size_t bi = h & mask;
+            int found = -1;
+            while (table[bi] != 0)
             {
-                int d = byType ? e.typeDepth : e.nameDepth;
-                if (d < 0) continue;
-                string key = byType ? e.unqualMangle : e.name;
-                if (key.length == 0) continue;
-                if (auto p = key in map)
+                int si = table[bi] - 1;
+                if (slots[si].key == key) { found = si; break; }
+                bi = (bi + 1) & mask;
+            }
+            if (found < 0)
+            {
+                slots[nSlots] = RankSlot(key, e.expr, d, 1);
+                table[bi] = cast(int)(nSlots + 1);
+                nSlots++;
+            }
+            else
+            {
+                if (d < slots[found].bestDepth)
                 {
-                    size_t si = *p;
-                    if (d < slots[si].bestDepth)
-                    {
-                        slots[si].bestDepth = d;
-                        slots[si].bestRel = e.expr;
-                        slots[si].count = 1;
-                    }
-                    else if (d == slots[si].bestDepth && e.expr != slots[si].bestRel)
-                    {
-                        slots[si].count++;
-                    }
+                    slots[found].bestDepth = d;
+                    slots[found].bestRel = e.expr;
+                    slots[found].count = 1;
                 }
-                else
+                else if (d == slots[found].bestDepth && e.expr != slots[found].bestRel)
                 {
-                    map[key] = nSlots;
-                    slots[nSlots++] = RankSlot(key, e.expr, d, 1);
+                    slots[found].count++;
                 }
             }
         }
@@ -1541,6 +1643,31 @@ private string buildScopeCode(const(IndexEntry)[] entries, bool byType)
     return "";
 }
 
+private string buildCallScopeCode()(const(string)[] names)
+{
+    if (__ctfe)
+    {
+        if (names.length == 0) return "";
+        size_t totalChars = 0;
+        foreach (nm; names)
+            if (isIdentStr(nm))
+                totalChars += 7 + nm.length + 4; // "enum c_" ~ nm ~ "=1;\n"
+        if (totalChars == 0) return "";
+        char[] buf;
+        buf.length = totalChars;
+        size_t pos = 0;
+        foreach (nm; names)
+        {
+            if (!isIdentStr(nm)) continue;
+            buf[pos .. pos + 7] = "enum c_"; pos += 7;
+            buf[pos .. pos + nm.length] = nm[]; pos += nm.length;
+            buf[pos .. pos + 4] = "=1;\n"; pos += 4;
+        }
+        return cast(string) buf;
+    }
+    return "";
+}
+
 private struct NameScope(U)
 {
     mixin(buildScopeCode(RelIndex!U.entries, false));
@@ -1549,6 +1676,43 @@ private struct NameScope(U)
 private struct TypeScope(U)
 {
     mixin(buildScopeCode(RelIndex!U.entries, true));
+}
+
+private struct CallScope(U)
+{
+    mixin(buildCallScopeCode(RelIndex!U.callableNames));
+}
+
+/// Fast per-type short-circuit: `false` on pure-data structs (zero `CallScope` instantiation!).
+private template hasAnyCallable(T)
+{
+    static if (isRowRef!T)
+        alias Root = TargetRoot!(FastUnqual!T.__ExtractRowType);
+    else
+        alias Root = TargetRoot!T;
+
+    static if (is(Root == void))
+        enum bool hasAnyCallable = false;
+    else
+        enum bool hasAnyCallable = RelIndex!Root.anyCallable;
+}
+
+/// O(1) callable-name check (only evaluated when `hasAnyCallable!T` is `true`).
+private template mayBeCallableName(T, string name)
+{
+    static if (isRowRef!T)
+        alias Root = TargetRoot!(FastUnqual!T.__ExtractRowType);
+    else
+        alias Root = TargetRoot!T;
+
+    static if (is(Root == void))
+        enum bool mayBeCallableName = false;
+    else static if (RelIndex!Root.anyOpDispatch)
+        enum bool mayBeCallableName = true;
+    else static if (isIdentStr(name))
+        enum bool mayBeCallableName = __traits(hasMember, CallScope!Root, "c_" ~ name);
+    else
+        enum bool mayBeCallableName = false;
 }
 
 private template TargetRoot(T)
@@ -1598,7 +1762,7 @@ private Hit[] bestHits(const(Hit)[] all)
     return null;
 }
 
-private string formatHits(const(Hit)[] hits)
+private string formatHits()(const(Hit)[] hits)
 {
     if (__ctfe)
     {
@@ -1647,7 +1811,7 @@ private struct FastLookup
 }
 
 /// Zero-allocation fast-path lookup for non-opDispatch name queries (eliminates intermediate Hit[] arrays!).
-private FastLookup fastResolveName(const(IndexEntry)[] entries, string typeName, string name)
+private FastLookup fastResolveName()(const(IndexEntry)[] entries, string typeName, string name)
 {
     if (__ctfe)
     {
@@ -1688,7 +1852,7 @@ private FastLookup fastResolveName(const(IndexEntry)[] entries, string typeName,
 }
 
 /// Zero-allocation fast-path lookup for unqualified exact-type queries.
-private FastLookup fastResolveType(const(IndexEntry)[] entries, string typeName, string targetName, string wantMangle, bool selfMatch, bool derefMatch)
+private FastLookup fastResolveType()(const(IndexEntry)[] entries, string typeName, string targetName, string wantMangle, bool selfMatch, bool derefMatch)
 {
     if (__ctfe)
     {
@@ -2213,7 +2377,7 @@ private string[] sortedUniqueExprs(const(Hit)[] hits)
 }
 
 /// Replace leading `"obj"` token in an expression with `"(*_ptr)"` for `ExtractView`.
-private string replaceObjWithDerefPtr(string expr)
+private string replaceObjWithDerefPtr()(string expr)
 {
     if (__ctfe)
     {

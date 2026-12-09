@@ -400,6 +400,69 @@ def gen_sweep_ecs256(
     return "\n".join(lines) + "\n"
 
 
+def gen_sweep_ecs256_rw(strategy: str, mod_name: str | None) -> str:
+    """256 archetypes x 12 functions (8 reads + 1 write each = 3,072 distinct written lookups)."""
+    lines = ["module bench_workload;", "import core.stdc.stdio : printf;"]
+    if mod_name:
+        lines.append(f"import {mod_name};")
+    n_comps = 64
+    for c in range(n_comps):
+        fs = " ".join(f"float c{c}_f{k} = 1;" for k in range(4))
+        lines.append(f"struct Comp{c} {{ {fs} }}")
+    calls = []
+    for a in range(256):
+        chosen: list[int] = []
+        x = (a * 17 + 3) % n_comps
+        stride = ((a % 7) * 2) + 5
+        while len(chosen) < 12:
+            if x not in chosen:
+                chosen.append(x)
+            x = (x + stride) % n_comps
+        fields = " ".join(f"Comp{c} m{idx};" for idx, c in enumerate(chosen))
+        lines.append(f"struct Arch{a} {{ {fields} }}")
+        fnames = [(f"c{c}_f{k}", f"m{idx}.c{c}_f{k}") for idx, c in enumerate(chosen) for k in range(4)]
+        for fi in range(12):
+            base = fi * 4
+            rd_idx = [(base + j) % 48 for j in range(8)]
+            wr_idx = (base + 3) % 48
+            if strategy == "manual":
+                rhs = " + ".join(f"x.{fnames[j][1]}" for j in rd_idx)
+                lhs = f"x.{fnames[wr_idx][1]}"
+            else:
+                rhs = " + ".join(f'x.Extract!"{fnames[j][0]}"' for j in rd_idx)
+                lhs = f'x.Extract!"{fnames[wr_idx][0]}"'
+            lines.append(f"float fn_{a}_{fi}(ref Arch{a} x) {{ float s = {rhs}; {lhs} = s; return s; }}")
+        calls.append(f"Arch{a} v{a}; " + " ".join(f"acc += fn_{a}_{fi}(v{a});" for fi in range(12)))
+    lines.append('void main() { double acc = 0; ' + " ".join(calls) + ' printf("%.2f\\n", acc); }')
+    return "\n".join(lines) + "\n"
+
+
+def gen_sweep_shared_rw(strategy: str, mod_name: str | None) -> str:
+    """256 thin roots over 1 shared tree x 13 functions (8 reads + 1 write each = 3,328 writes)."""
+    lines = ["module bench_workload;", "import core.stdc.stdio : printf;"]
+    if mod_name:
+        lines.append(f"import {mod_name};")
+    decls, shared_type, entries = _gen_13_tree("Sh")
+    lines.append(decls)
+    calls = []
+    for r in range(256):
+        lines.append(f"struct ThinRoot{r} {{ {shared_type} core; int tag{r}; }}")
+        for fi in range(13):
+            base = fi * 4
+            rd_idx = [(base + j) % 52 for j in range(8)]
+            wr_idx = (base + 3) % 52
+            if strategy == "manual":
+                rhs = " + ".join(f"x.core.{entries[j][1]}" for j in rd_idx)
+                lhs = f"x.core.{entries[wr_idx][1]}"
+            else:
+                rhs = " + ".join(f'x.Extract!"{entries[j][0]}"' for j in rd_idx)
+                lhs = f'x.Extract!"{entries[wr_idx][0]}"'
+            lines.append(f"float fn_{r}_{fi}(ref ThinRoot{r} x) {{ float s = {rhs}; {lhs} = s; return s; }}")
+        calls.append(f"ThinRoot{r} v{r}; " + " ".join(f"acc += fn_{r}_{fi}(v{r});" for fi in range(13)))
+    lines.append('void main() { double acc = 0; ' + " ".join(calls) + ' printf("%.2f\\n", acc); }')
+    return "\n".join(lines) + "\n"
+
+
 def _read_linux_rss_mb(pid: int) -> float:
     """Read live VmHWM (peak RSS) from /proc/<pid>/status on Linux, or 0.0 if unavailable."""
     try:
@@ -810,7 +873,9 @@ def main():
         ("chain16_32",   lambda s, m: gen_sweep_chain(16, 32, s, m),             False),
         ("flat4_2048",   lambda s, m: gen_sweep_flat(4, 2048, 64, s, m),         False),
         ("shared256_52", lambda s, m: gen_sweep_shared_tree(256, 52, s, m),      False),
+        ("shared256_rw", lambda s, m: gen_sweep_shared_rw(s, m),                 False),
         ("ecs256_48",    lambda s, m: gen_sweep_ecs256(256, 64, 12, "name", s, m), False),
+        ("ecs256_rw",    lambda s, m: gen_sweep_ecs256_rw(s, m),                 False),
         ("ecs256_type",  lambda s, m: gen_sweep_ecs256(256, 64, 12, "type", s, m), True),
     ]
 

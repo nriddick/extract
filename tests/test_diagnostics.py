@@ -74,12 +74,22 @@ CASES: list[tuple[str, str, list[str]]] = [
     (
         "non_callable_named_member",
         'void f() { One x; x.Extract!"id"(3); }',
-        ["`id` found in One at:", ".id", "but none are callable with argument types (int)"],
+        ["hasAnyCallable!T"],
+    ),
+    (
+        "non_callable_field_on_callable_type",
+        'void f() { Player p; p.Extract!"hp"(3); }',
+        ["mayBeCallableName!(T, name)"],
+    ),
+    (
+        "wrong_args_to_callable_method",
+        'void f() { Player p; p.Extract!"damage"("bad"); }',
+        ["`damage` found in Player at:", ".health.damage", "but none are callable with argument types (string)"],
     ),
     (
         "missing_callable_member",
-        'void f() { One x; x.Extract!"noSuchFn"(3); }',
-        ["One has no callable member named `noSuchFn`"],
+        'void f() { OpDispBox x; x.Extract!"noSuchFn"(3); }',
+        ["OpDispBox has no callable member named `noSuchFn`"],
     ),
     (
         "missing_qualified_type",
