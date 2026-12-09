@@ -14,32 +14,104 @@ Zero-import recursive member extraction, alias-based system dispatch, and data-o
 
 `extract` resolves nested members, components, properties, and methods across arbitrary aggregate hierarchies at compile time—compiling down to identical machine instructions as direct field access.
 
+Given a set of components, UDAs, and entity layouts:
+
 ```d
 import extract;
 import ecs;
 
-// Name, exact-type, and predicate extraction (LHS, RHS, &addr, rvalues, qualifiers)
-entity.Extract!"pos" = Vec3(1, 2, 3);
-entity.Extract!Position.pos.x += 5.0f;
-entity.Extract!(byUDA!PrimaryTag) = Vec3(0, 0, 0);
+// UDAs matched by byUDA!Attr
+struct PrimarySpawn {}
+struct NetSync {}
 
-// Member function forwarding (overloads, templates, default args, @property setters)
-entity.Extract!"damage"(20, 5);
-entity.Extract!"doubled" = 100;
+struct Vec3     { float x = 0, y = 0, z = 0; }
+struct Position { @NetSync Vec3 pos; }
+struct Velocity { Vec3 vel; }
+struct Shield   { int value = 50; }
+struct Weapon   { int ammo = 10; }
 
-// Optional / multi-match extraction
-if (auto s = entity.tryExtract!Shield) s.value -= 10;
-foreach (ref w; boss.ExtractAll!Weapon) w.ammo += 5;
-boss.ExtractAll!(byUDA!NetSync).each!((ref f) { /* heterogeneous types */ });
+struct Health
+{
+    @NetSync int hp = 100;
+    private int _cap = 100;
+
+    void damage(int amount, int pierce = 0) { hp -= (amount + pierce); }
+    @property int maxHp() const { return _cap; }
+    @property void maxHp(int v) { _cap = v; if (hp > v) hp = v; }
+}
+
+struct Player
+{
+    Position position;
+    Velocity velocity;
+    Health health;
+    Shield* shield;                   // nullable hot/cold hop
+    @PrimarySpawn Vec3 spawnPoint;
+}
+
+struct Enemy      { Position position; Velocity velocity; Health health; }
+struct Bullet     { Position position; Velocity velocity; }
+struct StaticProp { Position position; } // lacks Velocity -> skipped by integrate
+struct Boss
+{
+    Position position;
+    Velocity velocity;
+    Health health;
+    Weapon leftArm, rightArm;         // two Weapons -> matched by ExtractAll!Weapon
+    @NetSync ubyte phase = 1;
+}
+```
+
+Extraction, method forwarding, multi-match iteration, and heterogeneous system dispatch compile down to direct member accesses:
+
+```d
+// Name, exact-type, and UDA extraction (LHS, RHS, &addr, rvalues, qualifiers)
+player.Extract!"pos" = Vec3(1, 2, 3);              // -> player.position.pos
+player.Extract!Position.pos.x += 5.0f;             // -> player.position.pos.x
+player.Extract!(byUDA!PrimarySpawn) = Vec3(0,1,0); // -> player.spawnPoint
+
+// Member function & @property forwarding (overloads, templates, default args)
+player.Extract!"damage"(20, 5);                    // -> player.health.damage(20, 5)
+player.Extract!"damage"(10);                       // -> player.health.damage(10) (default pierce = 0)
+player.Extract!"maxHp" = 150;                      // -> player.health.maxHp(150) (@property setter)
+
+// Optional extraction (null-safe on pointer/class hops; returns null if absent)
+if (auto s = player.tryExtract!Shield)             // checks player.shield !is null automatically
+    s.value -= 10;
+
+// Multi-match: homogeneous foreach + heterogeneous compile-time unroll via .each!
+foreach (ref w; boss.ExtractAll!Weapon)            // visits boss.leftArm, boss.rightArm
+    w.ammo += 5;
+
+ubyte[64] packet;
+size_t cursor = 0;
+boss.ExtractAll!(byUDA!NetSync).each!((ref field) {
+    // Unrolled via static foreach (shallowest-first): ubyte phase, Vec3 pos, int hp
+    enum n = typeof(field).sizeof;
+    packet[cursor .. cursor + n] = (cast(const(ubyte)*) &field)[0 .. n];
+    cursor += n;
+});
 
 // Alias-based UFCS & multi-component system dispatch
-void integrate(ref Position p, in Velocity v, float dt) { p.pos += v.vel * dt; }
-entity.Apply!integrate(dt);
-entity.tryApply!integrate(dt); // compile-time no-op if components missing
+void integrate(ref Position p, in Velocity v, float dt)
+{
+    p.pos.x += v.vel.x * dt;
+    p.pos.y += v.vel.y * dt;
+    p.pos.z += v.vel.z * dt;
+}
 
-// Unified execution across AoS slices, Clustered SoA, AoSoA chunks, and mixed worlds
-players.ApplyEach!integrate(dt);
-dispatchSystem!integrate(aosPlayers[], soaEnemies, staticProps[], boss)(dt);
+player.Apply!integrate(dt);                        // -> integrate(player.position, player.velocity, dt)
+prop.tryApply!integrate(dt);                       // StaticProp lacks Velocity -> compile-time no-op (false)
+
+// Unified dispatch across mixed storage layouts (unrolled per pool at compile time)
+Player[]               aosPlayers;                 // AoS slice     -> ApplyEach loops elements in place
+SoA!Enemy              soaEnemies;                 // Clustered SoA -> ApplyEach hoists only Position/Velocity columns
+ChunkedSoA!(Bullet, 8) simdBullets;                // AoSoA chunks  -> ApplyEach runs 8-lane SIMD chunk loops
+StaticProp[]           staticProps;                // no Velocity   -> hasApply is false, skipped (0 code emitted)
+Boss                   boss;                       // single struct -> invokes boss.Apply!integrate(dt) once
+
+aosPlayers.ApplyEach!integrate(dt);
+dispatchSystem!integrate(aosPlayers, soaEnemies, simdBullets, staticProps, boss)(dt);
 ```
 
 ### Repository Layout
