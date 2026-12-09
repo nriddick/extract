@@ -1,8 +1,12 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
-
 # extract
 
 Zero-import recursive member extraction, alias-based system dispatch, and data-oriented ECS layout tools for D (tested on DMD 2.112–2.114+ and LDC 1.42–1.43+, `@safe`, `pure`, `nothrow`, `@nogc`, `-preview=dip1000`, `-preview=bitfields`, and `-betterC`).
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/compilation_performance_dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="assets/compilation_performance_light.png">
+  <img alt="Compilation performance: manual vs. Extract across DMD 2.114 and LDC 1.43" src="assets/compilation_performance_dark.png" width="760">
+</picture>
 
 ---
 
@@ -61,42 +65,59 @@ dispatchSystem!integrate(aosPlayers[], soaEnemies, staticProps[], boss)(dt);
 
 ---
 
-## Implementation Strategy Evaluation
+## Compilation Performance
 
-We benchmarked 6 strategies across DMD 2.114 (`-O -inline`) and LDC 1.43 (`-O2`) on synthetic ECS workloads (25 / 100 / 250 archetypes × 10 queries, wide diamond structs, and type-based extraction):
+Single-TU object compilation (`-c -Isource`, header-only) sweeping `manual` direct field paths (`e.tr.position.pos.px`) against `Extract` on **DMD 2.114.0** and **LDC 1.43.0** (LLVM 22.1.8) across fast/debug (`-c`, unoptimized with assertions & bounds checks enabled) and optimized (`dmd -c -O -inline -release`, `ldc2 -c -O2 -release`, and `ldc2 -c -O2 -release --linkonce-templates`) profiles:
 
-| Strategy | Mechanism | `ecs_100` DMD (ms / MB / tpl / `.o`) | `ecs_100` LDC (ms / MB / linked syms) | Verdict |
-|---|---|---:|---:|---|
-| `manual` | Direct `e.a.b.pos` | 213 ms / 65 MB / 226 / 533 KB | 809 ms / 150 MB / 0 | Baseline floor |
-| `direct_ctfe` *(v1)* | Per-`(T, name, Visited)` CTFE fn templates | 6,135 ms / 3,966 MB / 49,473 / 22.7 MB | 15,682 ms / 4,145 MB / 2 *(42k in `.o`)* | **Avoid:** breaks sharing & leaks dead CTFE functions |
-| `pure_tpl_nomixin` | Pure recursive templates + `.tupleof[i]` `followPath` | 2,043 ms / 519 MB / 17,499 / 1.48 MB | 1,743 ms / 624 MB / 2 | **Avoid:** nested calls hit 5× DMD codegen cliff (10.9s at N=250) |
-| `pure_tpl_mixin` | Memoized relative templates + dot string mixin | 848 ms / 466 MB / 16,284 / 994 KB | 1,494 ms / 609 MB / 2 | **Best only for sparse queries on huge (~80+ leaf) diamond structs** |
-| `std_flatten` | `std.traits` + recursive CTFE `flatten` | 641 ms / 212 MB / 4,837 / 1.00 MB | 1,271 ms / 300 MB / 2 | Fast, but Phobos dep, +71% templates vs zero-leak, no `-betterC`/types |
-| `indexed_zero_leak` | Zero-import memoized `RelIndex` in `enum` lambda | 640 ms / 198 MB / 2,829 / 1.02 MB | 1,282 ms / 292 MB / 2 | Fastest struct-only reference floor |
-| **`extract.d` *(v3 scoped hybrid)*** | Memoized `RelIndex` + pre-ranked `NameScope`/`TypeScope` + full D support | **738 ms / 293 MB / 2,336 / 1.04 MB** | **1,477 ms / 399 MB / 2** | **Winner:** O(1) zero-CTFE happy-path lookups; full feature set |
+| Workload | Compiler & Profile | Wall Time (`manual → Extract`) | Peak Memory (`manual → Extract`) | Object Size (`manual → Extract`) |
+|---|---|---:|---:|---:|
+| **`ecs_25`** *(25 arch × 10 name R/W)* | DMD fast (`-c`) | 41 → 132 ms *(3.2×)* | 30 → 94 MB *(+65 MB)* | 168 → 281 KB *(+68%)* |
+| | DMD opt (`-O -inline -release`) | 51 → 162 ms *(3.2×)* | 32 → 98 MB *(+66 MB)* | 163 → 272 KB *(+67%)* |
+| | LDC fast (`-c`) | 71 → 182 ms *(2.6×)* | 99 → 177 MB *(+78 MB)* | 171 → 257 KB *(+51%)* |
+| | LDC opt (`-O2 -release`) | 243 → 394 ms *(1.6×)* | 113 → 190 MB *(+77 MB)* | 130 → 212 KB *(+63%)* |
+| | LDC opt + `--linkonce-templates` | 243 → 344 ms *(1.4×)* | 113 → 189 MB *(+76 MB)* | 130 → **130 KB** *(0%)* |
+| **`ecs_100`** *(100 arch × 10 name R/W)* | DMD fast (`-c`) | 81 → 414 ms *(5.1×)* | 56 → 280 MB *(+224 MB)* | 551 → 1,005 KB *(+82%)* |
+| | DMD opt (`-O -inline -release`) | 212 → 738 ms *(3.5×)* | 65 → 301 MB *(+236 MB)* | 533 → 967 KB *(+81%)* |
+| | LDC fast (`-c`) | 173 → 557 ms *(3.2×)* | 134 → 396 MB *(+262 MB)* | 577 → 923 KB *(+60%)* |
+| | LDC opt (`-O2 -release`) | 799 → 1,366 ms *(1.7×)* | 150 → 407 MB *(+258 MB)* | 422 → 751 KB *(+78%)* |
+| | LDC opt + `--linkonce-templates` | 809 → 1,173 ms *(1.5×)* | 150 → 406 MB *(+256 MB)* | 422 → **422 KB** *(0%)* |
+| **`ecs_250`** *(250 arch × 10 name R/W)* | DMD fast (`-c`) | 182 → 1,052 ms *(5.8×)* | 108 → 648 MB *(+540 MB)* | 1,321 → 2,462 KB *(+86%)* |
+| | DMD opt (`-O -inline -release`) | 889 → 3,126 ms *(3.5×)* | 142 → 776 MB *(+634 MB)* | 1,276 → 2,367 KB *(+85%)* |
+| | LDC fast (`-c`) | 395 → 1,315 ms *(3.3×)* | 202 → 831 MB *(+628 MB)* | 1,391 → 2,260 KB *(+63%)* |
+| | LDC opt (`-O2 -release`) | 2,013 → 3,419 ms *(1.7×)* | 220 → 840 MB *(+620 MB)* | 1,008 → 1,834 KB *(+82%)* |
+| | LDC opt + `--linkonce-templates` | 2,013 → 2,913 ms *(1.4×)* | 219 → 836 MB *(+617 MB)* | 1,008 → **1,008 KB** *(0%)* |
+| **`type_100`** *(100 arch × 6 exact-type)* | DMD fast (`-c`) | 61 → 333 ms *(5.5×)* | 42 → 211 MB *(+169 MB)* | 407 → 675 KB *(+66%)* |
+| | DMD opt (`-O -inline -release`) | 121 → 455 ms *(3.7×)* | 48 → 223 MB *(+175 MB)* | 392 → 652 KB *(+66%)* |
+| | LDC fast (`-c`) | 132 → 435 ms *(3.3×)* | 119 → 317 MB *(+198 MB)* | 436 → 642 KB *(+47%)* |
+| | LDC opt (`-O2 -release`) | 586 → 1,002 ms *(1.7×)* | 132 → 329 MB *(+197 MB)* | 316 → 513 KB *(+62%)* |
+| | LDC opt + `--linkonce-templates` | 586 → 890 ms *(1.5×)* | 131 → 331 MB *(+200 MB)* | 316 → **316 KB** *(0%)* |
+| **`sparse_wide`** *(60 wide depth-5 × 2)* | DMD fast (`-c`) | 71 → 222 ms *(3.1×)* | 35 → 119 MB *(+84 MB)* | 257 → 314 KB *(+22%)* |
+| | DMD opt (`-O -inline -release`) | 263 → 415 ms *(1.6×)* | 41 → 125 MB *(+84 MB)* | 252 → 305 KB *(+21%)* |
+| | LDC fast (`-c`) | 132 → 294 ms *(2.2×)* | 116 → 217 MB *(+101 MB)* | 339 → 381 KB *(+13%)* |
+| | LDC opt (`-O2 -release`) | 879 → 1,062 ms *(1.2×)* | 131 → 231 MB *(+100 MB)* | 216 → 256 KB *(+19%)* |
+| | LDC opt + `--linkonce-templates` | 879 → 1,041 ms *(1.2×)* | 131 → 231 MB *(+100 MB)* | 216 → **216 KB** *(0%)* |
+| **`ecs256_48`** *(256 arch × 48 name reads)* | DMD fast (`-c`) | 202 → 2,195 ms *(10.9×)* | 112 → 999 MB *(+887 MB)* | 1,182 → 6,584 KB *(+457%)* |
+| | DMD opt (`-O -inline -release`) | 2,103 → 4,247 ms *(2.0×)* | 166 → 1,059 MB *(+893 MB)* | 1,264 → 6,597 KB *(+422%)* |
+| | LDC fast (`-c`) | 465 → 2,316 ms *(5.0×)* | 227 → 1,247 MB *(+1,020 MB)* | 1,340 → 5,663 KB *(+323%)* |
+| | LDC opt (`-O2 -release`) | 2,894 → 7,202 ms *(2.5×)* | 254 → 1,239 MB *(+985 MB)* | 996 → 5,043 KB *(+406%)* |
+| | LDC opt + `--linkonce-templates` | 2,903 → 4,522 ms *(1.6×)* | 254 → 1,213 MB *(+959 MB)* | 996 → **996 KB** *(0%)* |
 
-### Front-End Scaling Sweeps (DMD 2.114 `-o-`, Before vs. After Issue #1 Optimizations)
+- **Zero `.o` bloat on LDC with `--linkonce-templates`:** Every `LDC opt + --linkonce-templates` row matches `manual` `.o` size **byte-for-byte** (`0` emitted `Extract` symbols) while cutting `-O2` wall time by 14–37% on heavy fan-out (`ecs256_48`: `7.20 s → 4.52 s`, `5,043 KB → 996 KB`). Passing `--linkonce-templates` on unoptimized `ldc2 -c` has the same effect (`ecs_100`: `923 → 577 KB`, matching `manual`; with `-g` DWARF debug info: `1,752 → 920 KB` vs. `manual`'s `917 KB`).
+- **Deep nesting & standalone module footprint:** On 16 chains of 32 nested structs (`chain16_32`, 2,048 lookups), backend optimization dominates so `Extract` adds only **1.1×** wall time on both DMD opt (`10.02 → 10.70 s`) and LDC opt `--linkonce-templates` (`6.51 → 7.24 s`, `0%` `.o` delta). Compiling `source/extract.d` standalone produces a `44.3 KB` `.o` on DMD `-c` (`42.8 KB` opt) and `38.8 KB` on LDC `-c` (`32.6 KB` opt).
+- **Zero runtime overhead & competing strategies:** In a 20.5M-update hot loop, `Extract` matches `manual` identically on LDC `-O2` (`20.39 ms` vs. `20.40 ms`) and DMD `-O -inline` (`30.53 ms` vs. `30.48 ms`). Alternative implementation strategies (`std_flatten`, `indexed_zero_leak`, `pure_tpl_mixin`, `pure_tpl_nomixin`) remain in `bench/strategies/` for side-by-side comparison via `bench/run_bench.py`.
 
-| Workload | `manual` | Before (`b26b0dd` / `dc8a8c7` rw) | **Current `extract.d`** | Improvement |
-|---|---:|---:|---:|---:|
-| 16 roots (13 structs ea.), 52 names/root (832 lookups) | 0.05 s / 35 MB | 0.31 s / 218 MB | **0.23 s / 182 MB** | 1.4× faster · −17% RAM |
-| 16 chains of 32 nested structs, all 128 names/root | 0.14 s / 80 MB | 1.36 s / 864 MB | **0.77 s / 552 MB** | **1.8× faster · −36% RAM** |
-| 4 flat structs of 2,048 `float` fields, 64 lookups/root | 3.14 s / 4,184 MB | 6.90 s / 9,251 MB | **4.15 s / 4,685 MB** | **1.7× faster · −49% RAM (−4.6 GB)** |
-| 256 thin roots over 1 shared tree, 52 names/root (13,312 reads) | 0.08 s / 47 MB | 2.92 s / 1,704 MB | **1.18 s / 709 MB** | **2.5× faster · −58% RAM (−995 MB)** |
-| 256 thin roots, 8 reads + 1 write/fn (3,328 writes) | 0.12 s / 71 MB | 4.00 s / 2,248 MB | **1.56 s / 997 MB** | **2.6× faster · −56% RAM (−1.25 GB)** |
-| 256 archetypes × 12 of 64 components, 48 names/root (12,288 reads) | 0.12 s / 92 MB | 2.76 s / 1,675 MB | **1.33 s / 860 MB** | **2.1× faster · −49% RAM (−815 MB)** |
-| 256 archetypes × 12 fns, 8 reads + 1 write/fn (3,072 writes) | 0.16 s / 111 MB | 3.76 s / 2,204 MB | **1.69 s / 1,126 MB** | **2.2× faster · −49% RAM (−1.08 GB)** |
-| 256 archetypes × 12 component types (`Extract!Comp`) | 0.12 s / 88 MB | 1.02 s / 668 MB | **0.82 s / 538 MB** | **1.2× faster · −19% RAM** |
+---
 
-### Key Compiler Lessons
+## Key Compiler Lessons
+
 1. **Immediately-invoked `enum` lambdas (`enum X = () { ... }();`) eliminate CTFE symbol bloat:** Unlike CTFE function templates (which DMD and LDC emit into `.o` files), `enum` lambdas produce zero object-file symbols and work cleanly under `-betterC`.
 2. **Pre-ranked `NameScope!U` / `TypeScope!U` structs eliminate per-lookup CTFE:** Ranking `RelIndex!U` once per unqualified root using a single unified O(1)-sampled open-addressing hash table (identical in normal D and `-betterC`, zero `core.internal.newaa` dependency) into `enum n_<name> = "obj.path";` / `enum t_<mangle> = "obj.path";` lets `__traits(hasMember)` / `__traits(getMember)` resolve every successful lookup in O(1) via the compiler's own symbol table—zero `resolveName` templates and zero CTFE per lookup.
 3. **Split 0-arg and constrained N-arg `Extract` overloads for fast assignments:** D's property-assignment rewrite speculatively probes `Extract!"f"(e, v)` on every `e.Extract!"f" = v`. Constraining the N-arg call-forwarding overload on `hasAnyCallable!T && mayBeCallableName!(T, name)` short-circuits plain data fields without instantiating the N-arg overload or running `resolveCall`, making writes as fast as reads while preserving `@property` setter rewrites (`co.Extract!"doubled" = 100`) and rejecting invalid `x.Extract!"id"(3)` calls.
 4. **Iterate `static foreach (i, alias f; T.tupleof)` instead of `T.tupleof[i]`:** Indexing `T.tupleof[i]` rebuilds the field tuple on every access (O(fields²)); switching to `alias f` plus preallocated CTFE arrays cut 2,048-field compile RAM overhead by ~10×.
 5. **Never put `Visited...` on acyclic value structs:** Value structs/unions cannot form cycles in D. Keeping `Visited` empty until crossing a pointer/class/interface preserves 100% index sharing for shared components (`Transform`, `Position`, `Vec3`) across all archetypes.
-6. **Single-line string mixins beat recursive no-mixin accessors:** `mixin("obj" ~ path)` produces half the symbols, 33% smaller `.o` files, and 3.7× faster DMD compiles at N=250 than recursive `followPath!(i0, i1, i2)`.
-7. **Use `ldc2 --linkonce-templates` on large LDC builds:** Without it, LDC emits every instantiated `Extract` wrapper into `.o` even when fully inlined (`ecs256_48` with 12,288 lookups: `5,043 KB` `.o`, `7.14 s`). Passing `--linkonce-templates` eliminates all 12,288 wrappers before writing `.o`—matching `manual`'s exact `995.8 KB` `.o` (`0` `Extract` symbols) and cutting build time to `4.47 s`.
-8. **Runtime overhead is 0% when optimized:** A 20.5M-update hot loop matches `manual` identically on LDC `-O2` (`20.39 ms` vs `20.40 ms`) and DMD `-O -inline` (`30.53 ms` vs `30.48 ms`), and LDC `-O0` honors `pragma(inline, true)` (`alwaysinline`).
+6. **Single-line string mixins beat recursive no-mixin accessors:** `mixin("obj" ~ path)` produces half the symbols, ~33% smaller `.o` files, and 3.7× faster DMD compiles at N=250 than recursive `followPath!(i0, i1, i2)`.
+7. **Use `ldc2 --linkonce-templates` on LDC builds:** Without it, LDC emits every instantiated `Extract` wrapper into `.o` even when fully inlined (`ecs256_48` with 12,288 lookups: `5,043 KB` `.o`, `7.20 s`). Passing `--linkonce-templates` eliminates all 12,288 wrappers before writing `.o`—matching `manual`'s exact `995.8 KB` `.o` (`0` `Extract` symbols) and cutting `-O2` build time to `4.52 s` (and works identically on unoptimized `-c` builds).
+8. **Runtime overhead is 0% when optimized:** A 20.5M-update hot loop matches `manual` identically on LDC `-O2` (`20.39 ms` vs. `20.40 ms`) and DMD `-O -inline` (`30.53 ms` vs. `30.48 ms`), and LDC `-O0` honors `pragma(inline, true)` (`alwaysinline`).
 
 ---
 
