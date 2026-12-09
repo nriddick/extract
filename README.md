@@ -163,3 +163,9 @@ ldc2 --betterC -O2 -Isource -run tests/test_ecs.d
 python3 bench/run_bench.py --work-dir /tmp/extract_bench --out-json /tmp/extract_bench/results.json
 ldc2 -i -O3 -mcpu=native -Isource -run bench/bench_dod.d
 ```
+
+---
+
+## License
+
+Distributed under the [Boost Software License 1.0](LICENSE) (`BSL-1.0`).
