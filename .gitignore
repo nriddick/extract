@@ -1,0 +1,29 @@
+# D / compiler build artifacts
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dll
+*.dylib
+*.exe
+*.out
+*.lst
+*.map
+*.di
+*.deps
+docs/
+.dub/
+dub.selections.json
+
+# Python / benchmark scratch
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Editor / OS
+.DS_Store
+*~
+*.swp
+.vscode/
+.idea/
