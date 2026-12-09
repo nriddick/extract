@@ -2,7 +2,7 @@
 
 # extract
 
-Zero-import recursive member extraction, alias-based system dispatch, and data-oriented ECS layout tools for D (tested on DMD 2.114+ and LDC 1.43+, `@safe`, `pure`, `nothrow`, `@nogc`, `-preview=dip1000`, `-preview=bitfields`, and `-betterC`).
+Zero-import recursive member extraction, alias-based system dispatch, and data-oriented ECS layout tools for D (tested on DMD 2.112–2.114+ and LDC 1.42–1.43+, `@safe`, `pure`, `nothrow`, `@nogc`, `-preview=dip1000`, `-preview=bitfields`, and `-betterC`).
 
 ---
 
@@ -42,8 +42,22 @@ dispatchSystem!integrate(aosPlayers[], soaEnemies, staticProps[], boss)(dt);
 
 - `source/extract.d` — Core zero-import hybrid engine (`Extract`, `tryExtract`, `ExtractAll`, `each`, `Apply`, `tryApply`, `hasExtract`, `hasApply`, `extractPath`, `byUDA`)
 - `source/ecs.d` — Data-oriented ECS companion (`componentByteRange`, `systemFootprint`, `fitsInCacheLine`, `formatFootprint`, `SuggestClusters`, `SoA`, `ChunkedSoA`, `SparseColumn`, `ApplyEach`, `dispatchSystem`, `joinSparse`)
-- `tests/` — Correctness & edge-case mapping suite (`test_extract.d`, `test_ecs.d`, `test_betterc.d`, `fixtures.d`)
-- `bench/` — Reproducible compile-time/RAM/bloat bake-off (`run_bench.py`, `strategies/`) and runtime DOD progression benchmark (`bench_dod.d`)
+- `tests/` — Correctness, visibility, null-safety, and compile-failure diagnostic suites (`test_extract.d`, `test_ecs.d`, `test_betterc.d`, `test_diagnostics.py`, `fixtures.d`)
+- `bench/` — Cross-platform (POSIX & Windows) compile-time/RAM/bloat bake-off & front-end sweeps (`run_bench.py`, `strategies/`) and runtime DOD progression benchmark (`bench_dod.d`)
+
+---
+
+## Search, Ranking & Safety Rules
+
+- **Candidates**: `public` / `export` instance fields (including `std.typecons.Tuple` / variadic `AliasSeq` fields via `.tupleof[i]`), `alias this` projections (field or `@property`/method), 0-argument non-field members (`@property`, 0-arg methods, aliases, enums, static variables), `opDispatch` fallbacks, and callable member functions when arguments are passed (`Extract!"fn"(args...)`).
+- **Traversed containers**: value `struct`s and `union`s, single pointers (`T*` to aggregates), `class` hierarchies (including base classes and shadowed base fields), and `interface` references. Cycle tracking engages automatically on pointer, class, interface, and non-field `alias this` hops.
+- **Not traversed**: arrays, slices, associative arrays, and double pointers (`T**`).
+- **Visibility**: non-`public` / non-`export` fields (`private`, `package`, `protected`) are skipped during indexing—they are neither candidates nor searched through, and never shadow or tie with accessible `public` members.
+- **Ranking & ties** (same shallowest-wins tie rule as Go's promoted fields on embedded structs):
+  - **By name**: direct member (`0`) < value `alias this` (`+1`) < value `struct`/`union` hop (`+2`) < nullable pointer/class/interface hop (`+3`) < two value-struct hops (`+4`). Moving a component behind a hot/cold pointer (`ColdBlob*`) therefore never creates a tie with an inline value field.
+  - **By type**: `<self>` (`0`) < `(*obj)` / `alias this` (`1`) < direct field (`2`) < dereferenced pointee `(*obj.p)` (`3`) < value-struct child (`+2`) < pointer/class/interface child (`+3`). Unqualified `Target` matches ignoring field qualifiers; qualified `Target` (`const Vec3`) requires an exact qualifier match.
+  - **Ambiguity**: any tie at the nearest depth is a compile-time error listing all tied candidate paths.
+- **Null pointers & class references**: plain `Extract` dereferences pointer/class hops directly (faulting if `null`, identical to writing `obj.cold.gold`). `tryExtract` and `tryApply` automatically guard every dereferenced pointer/class/interface hop along the path—returning `null` / `false` safely when any intermediate hop is `null`, with **zero runtime checks emitted** for value-only paths.
 
 ---
 
@@ -53,19 +67,33 @@ We benchmarked 6 strategies across DMD 2.114 (`-O -inline`) and LDC 1.43 (`-O2`)
 
 | Strategy | Mechanism | `ecs_100` DMD (ms / MB / tpl / `.o`) | `ecs_100` LDC (ms / MB / linked syms) | Verdict |
 |---|---|---:|---:|---|
-| `manual` | Direct `e.a.b.pos` | 204 ms / 65 MB / 226 / 533 KB | 799 ms / 149 MB / 0 | Baseline floor |
+| `manual` | Direct `e.a.b.pos` | 213 ms / 65 MB / 226 / 533 KB | 809 ms / 150 MB / 0 | Baseline floor |
 | `direct_ctfe` *(v1)* | Per-`(T, name, Visited)` CTFE fn templates | 6,135 ms / 3,966 MB / 49,473 / 22.7 MB | 15,682 ms / 4,145 MB / 2 *(42k in `.o`)* | **Avoid:** breaks sharing & leaks dead CTFE functions |
 | `pure_tpl_nomixin` | Pure recursive templates + `.tupleof[i]` `followPath` | 2,043 ms / 519 MB / 17,499 / 1.48 MB | 1,743 ms / 624 MB / 2 | **Avoid:** nested calls hit 5× DMD codegen cliff (10.9s at N=250) |
 | `pure_tpl_mixin` | Memoized relative templates + dot string mixin | 848 ms / 466 MB / 16,284 / 994 KB | 1,494 ms / 609 MB / 2 | **Best only for sparse queries on huge (~80+ leaf) diamond structs** |
 | `std_flatten` | `std.traits` + recursive CTFE `flatten` | 641 ms / 212 MB / 4,837 / 1.00 MB | 1,271 ms / 300 MB / 2 | Fast, but Phobos dep, +71% templates vs zero-leak, no `-betterC`/types |
 | `indexed_zero_leak` | Zero-import memoized `RelIndex` in `enum` lambda | 640 ms / 198 MB / 2,829 / 1.02 MB | 1,282 ms / 292 MB / 2 | Fastest struct-only reference floor |
-| **`extract.d` *(v2 hybrid)*** | Memoized `RelIndex` in `enum` lambda + full D type/method/pred support | **777 ms / 306 MB / 2,939 / 1.02 MB** | **1,486 ms / 412 MB / 2** | **Winner:** 8–10× faster & 13× less RAM than v1; full feature set |
+| **`extract.d` *(v3 scoped hybrid)*** | Memoized `RelIndex` + pre-ranked `NameScope`/`TypeScope` + full D support | **738 ms / 293 MB / 2,336 / 1.04 MB** | **1,477 ms / 399 MB / 2** | **Winner:** O(1) zero-CTFE happy-path lookups; full feature set |
+
+### Front-End Scaling Sweeps (DMD 2.114 `-o-`, Before vs. After Issue #1 Optimizations)
+
+| Workload | `manual` | `extract.d` *(v2)* | **`extract.d` *(v3)*** | Improvement |
+|---|---:|---:|---:|---:|
+| 16 roots (13 structs ea.), 52 names/root (832 lookups) | 0.05 s / 35 MB | 0.31 s / 218 MB | **0.22 s / 177 MB** | 1.4× faster · −19% RAM |
+| 16 chains of 32 nested structs, all 128 names/root | 0.14 s / 80 MB | 1.36 s / 864 MB | **0.74 s / 537 MB** | **1.8× faster · −38% RAM** |
+| 4 flat structs of 2,048 `float` fields, 64 lookups/root | 3.19 s / 4,184 MB | 6.90 s / 9,251 MB | **3.87 s / 4,630 MB** | **1.8× faster · −50% RAM (−4.6 GB)** |
+| 256 thin roots over 1 shared tree, 52 names/root (13,312 lookups) | 0.08 s / 46 MB | 2.92 s / 1,704 MB | **1.15 s / 747 MB** | **2.5× faster · −56% RAM (−957 MB)** |
+| 256 archetypes × 12 of 64 components, 48 names/root (12,288 lookups) | 0.12 s / 91 MB | 2.76 s / 1,675 MB | **1.27 s / 882 MB** | **2.2× faster · −47% RAM (−793 MB)** |
+| 256 archetypes × 12 component types (`Extract!Comp`) | 0.12 s / 88 MB | 1.02 s / 668 MB | **0.73 s / 507 MB** | **1.4× faster · −24% RAM** |
 
 ### Key Compiler Lessons
 1. **Immediately-invoked `enum` lambdas (`enum X = () { ... }();`) eliminate CTFE symbol bloat:** Unlike CTFE function templates (which DMD and LDC emit into `.o` files), `enum` lambdas produce zero object-file symbols and work cleanly under `-betterC`.
-2. **Never put `Visited...` on acyclic value structs:** Value structs/unions cannot form cycles in D. Keeping `Visited` empty until crossing a pointer/class/interface preserves 100% index sharing for shared components (`Transform`, `Position`, `Vec3`) across all archetypes.
-3. **Single-line string mixins beat recursive no-mixin accessors:** `mixin("obj" ~ path)` produces half the symbols, 33% smaller `.o` files, and 3.7× faster DMD compiles at N=250 than recursive `followPath!(i0, i1, i2)`.
-4. **Runtime overhead is 0% when optimized:** Across all strategies, a 20.5M-update hot loop matches `manual` within noise on both LDC `-O2` (~17.8 ms) and DMD `-O -inline` (~27.8 ms), and LDC `-O0` also honors `pragma(inline, true)` (`alwaysinline`).
+2. **Pre-ranked `NameScope!U` / `TypeScope!U` structs eliminate per-lookup CTFE:** Ranking `RelIndex!U` once per unqualified root into `enum n_<name> = "obj.path";` / `enum t_<mangle> = "obj.path";` lets `__traits(hasMember)` / `__traits(getMember)` resolve every successful lookup in O(1) via the compiler's own symbol table—zero `resolveName` templates and zero CTFE per lookup.
+3. **Iterate `static foreach (i, alias f; T.tupleof)` instead of `T.tupleof[i]`:** Indexing `T.tupleof[i]` rebuilds the field tuple on every access (O(fields²)); switching to `alias f` plus preallocated CTFE arrays cut 2,048-field compile RAM overhead by 12×.
+4. **Never put `Visited...` on acyclic value structs:** Value structs/unions cannot form cycles in D. Keeping `Visited` empty until crossing a pointer/class/interface preserves 100% index sharing for shared components (`Transform`, `Position`, `Vec3`) across all archetypes.
+5. **Single-line string mixins beat recursive no-mixin accessors:** `mixin("obj" ~ path)` produces half the symbols, 33% smaller `.o` files, and 3.7× faster DMD compiles at N=250 than recursive `followPath!(i0, i1, i2)`.
+6. **Use `ldc2 --linkonce-templates` on large LDC builds:** Without it, LDC emits every instantiated `Extract` wrapper into `.o` even when fully inlined (`ecs256_48` with 12,288 lookups: `5,043 KB` `.o`, `7.14 s`). Passing `--linkonce-templates` eliminates all 12,288 wrappers before writing `.o`—matching `manual`'s exact `995.8 KB` `.o` (`0` `Extract` symbols) and cutting build time to `4.47 s`.
+7. **Runtime overhead is 0% when optimized:** A 20.5M-update hot loop matches `manual` identically on LDC `-O2` (`20.39 ms` vs `20.40 ms`) and DMD `-O -inline` (`30.53 ms` vs `30.48 ms`), and LDC `-O0` honors `pragma(inline, true)` (`alwaysinline`).
 
 ---
 
@@ -159,8 +187,12 @@ dmd -i -Isource -preview=dip1000 -O -inline -run tests/test_ecs.d
 dmd -betterC -O -inline -Isource -run tests/test_ecs.d
 ldc2 --betterC -O2 -Isource -run tests/test_ecs.d
 
-# Compile-time strategy bake-off & DOD runtime progression benchmark
+# Compile-failure diagnostic message suite (verifies exact error text on DMD & LDC)
+python3 tests/test_diagnostics.py
+
+# Compile-time strategy bake-off, front-end sweeps & DOD runtime progression benchmark
 python3 bench/run_bench.py --work-dir /tmp/extract_bench --out-json /tmp/extract_bench/results.json
+python3 bench/run_bench.py --suite sweeps --only manual,extract_hybrid --frontend-only --work-dir /tmp/extract_sweeps --out-json /tmp/extract_sweeps/results.json
 ldc2 -i -O3 -mcpu=native -Isource -run bench/bench_dod.d
 ```
 

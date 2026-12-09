@@ -672,6 +672,25 @@ void testSparseColumn() nothrow @nogc
     p3.attach(9, PoisonEffect(12, 2.0f)); // entity 9 is in tail chunk!
     joinSparse!applyPoison(chunked, p3)(1.0f);
     assert(chunked[9].Extract!"hp" == 88 && chunked[0].Extract!"hp" == 100);
+
+    // Null-safe `tryExtract` & `tryApply` on `SoA!HotColdEntity` `RowRef`
+    static struct ColdBag { int pad = 1; int gold = 50; }
+    static struct HotColdRow { Health health; ColdBag* cold; }
+    static void addGold(ref ColdBag b, int delta) @safe pure nothrow @nogc { b.gold += delta; }
+
+    SoA!HotColdRow hcStore;
+    ColdBag bag = ColdBag(1, 50);
+    hcStore.push(HotColdRow(Health(100, 100), null));
+    hcStore.push(HotColdRow(Health(100, 100), &bag));
+    assert(hcStore[0].tryExtract!"gold" is null);
+    assert(hcStore[0].tryExtract!ColdBag is null);
+    assert(!hcStore[0].tryApply!addGold(25));
+    auto gp = hcStore[1].tryExtract!"gold";
+    assert(gp !is null && *gp == 50);
+    *gp = 75;
+    assert(bag.gold == 75);
+    assert(hcStore[1].tryApply!addGold(25));
+    assert(bag.gold == 100);
 }
 
 extern(C) int main() nothrow @nogc

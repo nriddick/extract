@@ -41,8 +41,8 @@ auto ref Extract(string name, T, Args...)(auto ref T obj, auto ref Args args)
         alias RowT = CopyQuals!(T, FastUnqual!T.__ExtractRowType);
         static if (Args.length == 0)
         {
-            enum hit = resolveName!(RowT, name);
-            return mixin(rewriteRowExpr!(FastUnqual!T.__ExtractRowType)(hit.expr));
+            enum expr = resolveNameExpr!(RowT, name);
+            return mixin(rewriteRowExpr!(FastUnqual!T.__ExtractRowType)(expr));
         }
         else
         {
@@ -53,8 +53,17 @@ auto ref Extract(string name, T, Args...)(auto ref T obj, auto ref Args args)
     }
     else static if (Args.length == 0)
     {
-        enum hit = resolveName!(T, name);
-        return mixin(hit.expr);
+        alias Root = TargetRoot!T;
+        static if (!is(Root == void) && !RelIndex!Root.anyOpDispatch &&
+                   __traits(hasMember, NameScope!Root, "n_" ~ name))
+        {
+            return mixin(__traits(getMember, NameScope!Root, "n_" ~ name));
+        }
+        else
+        {
+            enum hit = resolveName!(T, name);
+            return mixin(hit.expr);
+        }
     }
     else
     {
@@ -73,8 +82,38 @@ auto ref Extract(Target, T)(auto ref T obj)
     static if (isRowRef!T)
     {
         alias RowT = CopyQuals!(T, FastUnqual!T.__ExtractRowType);
-        enum hit = resolveType!(RowT, Target);
-        return mixin(rewriteRowExpr!(FastUnqual!T.__ExtractRowType)(hit.expr));
+        enum expr = resolveTypeExpr!(RowT, Target);
+        return mixin(rewriteRowExpr!(FastUnqual!T.__ExtractRowType)(expr));
+    }
+    else static if (is(Target == FastUnqual!Target))
+    {
+        static if (is(FastUnqual!T == Target))
+        {
+            return obj;
+        }
+        else
+        {
+            alias Root = TargetRoot!T;
+            static if (!is(Root == void) && !isAggregate!(FastUnqual!T) && is(Root == Target))
+            {
+                static if (__traits(compiles, __traits(getAliasThis, Root)) && __traits(getAliasThis, Root).length > 0)
+                {
+                    enum hit = resolveType!(T, Target);
+                    return mixin(hit.expr);
+                }
+                else
+                    return *obj;
+            }
+            else static if (!is(Root == void) && __traits(hasMember, TypeScope!Root, "t_" ~ Target.mangleof))
+            {
+                return mixin(__traits(getMember, TypeScope!Root, "t_" ~ Target.mangleof));
+            }
+            else
+            {
+                enum hit = resolveType!(T, Target);
+                return mixin(hit.expr);
+            }
+        }
     }
     else
     {
@@ -106,17 +145,121 @@ if (!is(Pred) && !is(typeof(Pred) : string))
 // Optional / Nullable Extraction (`tryExtract`)
 // ---------------------------------------------------------------------------
 
+private template isNullableHop(U)
+{
+    alias UU = FastUnqual!U;
+    enum bool isNullableHop = is(UU == class) || is(UU == interface) || is(UU == P*, P);
+}
+
+private void appendUniqueStr(ref string[] arr, string val)
+{
+    if (__ctfe)
+    {
+        if (val.length == 0) return;
+        foreach (existing; arr)
+            if (existing == val) return;
+        arr ~= val;
+    }
+}
+
+/// Extract every strictly dereferenced prefix of `expr` in evaluation order
+/// (e.g. `"obj.p.deep"` -> `["obj", "obj.p"]`, `"(*obj.p)"` -> `["obj", "obj.p"]`).
+private string[] extractDerefedPrefixes(string expr)
+{
+    if (__ctfe)
+    {
+        string[] prefs;
+
+        // Peel outer `(*inner)` if matching closing paren is at the very end
+        if (expr.length >= 4 && expr[0] == '(' && expr[1] == '*' && expr[$ - 1] == ')')
+        {
+            int depth = 0;
+            bool outerMatch = true;
+            foreach (i; 0 .. expr.length - 1)
+            {
+                if (expr[i] == '(') depth++;
+                else if (expr[i] == ')') depth--;
+                if (depth == 0) { outerMatch = false; break; }
+            }
+            if (outerMatch)
+            {
+                string inner = expr[2 .. $ - 1];
+                foreach (sub; extractDerefedPrefixes(inner))
+                    appendUniqueStr(prefs, sub);
+                appendUniqueStr(prefs, inner);
+                return prefs;
+            }
+        }
+
+        int pDepth = 0;
+        int bDepth = 0;
+        foreach (i; 0 .. expr.length)
+        {
+            char c = expr[i];
+            if (c == '(') pDepth++;
+            else if (c == ')') pDepth--;
+            else if (c == '[') bDepth++;
+            else if (c == ']') bDepth--;
+            else if (c == '.' && pDepth == 0 && bDepth == 0)
+            {
+                string pref = expr[0 .. i];
+                if (pref.length >= 4 && pref[0] == '(' && pref[1] == '*' && pref[$ - 1] == ')')
+                {
+                    foreach (sub; extractDerefedPrefixes(pref))
+                        appendUniqueStr(prefs, sub);
+                }
+                appendUniqueStr(prefs, pref);
+            }
+        }
+        return prefs;
+    }
+    return null;
+}
+
+/// Build a runtime null-check boolean expression for every nullable pointer/class/interface
+/// hop dereferenced along `expr` on `T`. Returns `""` when no nullable hop exists (zero cost).
+private template nullGuardExpr(T, string expr)
+{
+    enum string[] _prefs = extractDerefedPrefixes(expr);
+    enum string nullGuardExpr = () {
+        if (__ctfe)
+        {
+            string guard;
+            static foreach (p; _prefs)
+            {
+                static if (__traits(compiles, ExprType!(T, p)))
+                {
+                    static if (isNullableHop!(ExprType!(T, p)))
+                    {
+                        if (guard.length > 0) guard ~= " && ";
+                        guard ~= "((" ~ p ~ ") !is null)";
+                    }
+                }
+            }
+            return guard;
+        }
+        return null;
+    }();
+}
+
 /// Return a pointer to the unambiguously matched component of type `Target`,
-/// or a typed `null` (`CopyQuals!(T, Target)*`) if absent or ambiguous.
+/// or a typed `null` (`CopyQuals!(T, Target)*`) if absent, ambiguous, non-addressable,
+/// or if any intermediate pointer/class/interface hop on the path is `null` at runtime.
 pragma(inline, true)
 auto tryExtract(Target, T)(return ref T obj)
 if (!isRowRef!T)
 {
     static if (hasExtract!(T, Target))
     {
-        enum hit = resolveType!(T, Target);
-        static if (__traits(compiles, &mixin(hit.expr)))
-            return &mixin(hit.expr);
+        enum expr = resolveTypeExpr!(T, Target);
+        static if (__traits(compiles, &mixin(expr)))
+        {
+            enum guard = nullGuardExpr!(T, expr);
+            static if (guard.length > 0)
+                return mixin(guard) ? &mixin(expr) : null;
+            else
+                return &mixin(expr);
+        }
         else
             return cast(CopyQuals!(T, Target)*) null;
     }
@@ -132,11 +275,17 @@ auto tryExtract(Target, T)(T obj)
 if (isRowRef!T)
 {
     alias RowT = CopyQuals!(T, FastUnqual!T.__ExtractRowType);
-    static if (hasExtract!(RowT, Target) && resolveType!(RowT, Target).expr != "obj")
+    static if (hasExtract!(RowT, Target) && resolveTypeExpr!(RowT, Target) != "obj")
     {
-        enum expr = rewriteRowExpr!(FastUnqual!T.__ExtractRowType)(resolveType!(RowT, Target).expr);
+        enum expr = rewriteRowExpr!(FastUnqual!T.__ExtractRowType)(resolveTypeExpr!(RowT, Target));
         static if (__traits(compiles, &mixin(expr)))
-            return &mixin(expr);
+        {
+            enum guard = nullGuardExpr!(T, expr);
+            static if (guard.length > 0)
+                return mixin(guard) ? &mixin(expr) : null;
+            else
+                return &mixin(expr);
+        }
         else
             return cast(CopyQuals!(T, Target)*) null;
     }
@@ -145,16 +294,23 @@ if (isRowRef!T)
 }
 
 /// Return a pointer to the unambiguously matched lvalue member named `name`,
-/// or `null` if absent, ambiguous, or non-addressable (e.g. bitfield / rvalue property).
+/// or `null` if absent, ambiguous, non-addressable (e.g. bitfield / rvalue property),
+/// or if any intermediate pointer/class/interface hop on the path is `null` at runtime.
 pragma(inline, true)
 auto tryExtract(string name, T)(return ref T obj)
 if (!isRowRef!T)
 {
     static if (hasExtract!(T, name))
     {
-        enum hit = resolveName!(T, name);
-        static if (__traits(compiles, &mixin(hit.expr)))
-            return &mixin(hit.expr);
+        enum expr = resolveNameExpr!(T, name);
+        static if (__traits(compiles, &mixin(expr)))
+        {
+            enum guard = nullGuardExpr!(T, expr);
+            static if (guard.length > 0)
+                return mixin(guard) ? &mixin(expr) : null;
+            else
+                return &mixin(expr);
+        }
         else
             return null;
     }
@@ -172,9 +328,15 @@ if (isRowRef!T)
     alias RowT = CopyQuals!(T, FastUnqual!T.__ExtractRowType);
     static if (hasExtract!(RowT, name))
     {
-        enum expr = rewriteRowExpr!(FastUnqual!T.__ExtractRowType)(resolveName!(RowT, name).expr);
+        enum expr = rewriteRowExpr!(FastUnqual!T.__ExtractRowType)(resolveNameExpr!(RowT, name));
         static if (__traits(compiles, &mixin(expr)))
-            return &mixin(expr);
+        {
+            enum guard = nullGuardExpr!(T, expr);
+            static if (guard.length > 0)
+                return mixin(guard) ? &mixin(expr) : null;
+            else
+                return &mixin(expr);
+        }
         else
             return null;
     }
@@ -191,7 +353,13 @@ if (!is(Pred) && !is(typeof(Pred) : string) && !isRowRef!T)
     {
         enum hit = resolvePred!(T, Pred);
         static if (__traits(compiles, &mixin(hit.expr)))
-            return &mixin(hit.expr);
+        {
+            enum guard = nullGuardExpr!(T, hit.expr);
+            static if (guard.length > 0)
+                return mixin(guard) ? &mixin(hit.expr) : null;
+            else
+                return &mixin(hit.expr);
+        }
         else
             return null;
     }
@@ -211,7 +379,13 @@ if (!is(Pred) && !is(typeof(Pred) : string) && isRowRef!T)
     {
         enum expr = rewriteRowExpr!(FastUnqual!T.__ExtractRowType)(resolvePred!(RowT, Pred).expr);
         static if (__traits(compiles, &mixin(expr)))
-            return &mixin(expr);
+        {
+            enum guard = nullGuardExpr!(T, expr);
+            static if (guard.length > 0)
+                return mixin(guard) ? &mixin(expr) : null;
+            else
+                return &mixin(expr);
+        }
         else
             return null;
     }
@@ -275,19 +449,20 @@ pragma(inline, true)
 auto ref Apply(alias fn, T, Args...)(auto ref T obj, auto ref Args args)
 {
     enum bool[Args.length] argIsRef = collectIsRef!args;
-    return applyDispatch!(fn, T, argIsRef, Args)(obj, args);
+    return applyDispatch!(fn, T, argIsRef, false, Args)(obj, args);
 }
 
 /// Conditional `Apply`: invokes `Apply!fn(obj, args)` and returns `true` if `T`
-/// satisfies `fn`'s required components; otherwise compiles to a zero-cost no-op
-/// returning `false`.
+/// satisfies `fn`'s required components and all traversed pointer/class/interface
+/// hops are non-null at runtime; otherwise returns `false` (zero runtime check when
+/// no nullable hops are traversed).
 pragma(inline, true)
 bool tryApply(alias fn, T, Args...)(auto ref T obj, auto ref Args args)
 {
     static if (hasApply!(T, fn, Args))
     {
-        Apply!fn(obj, args);
-        return true;
+        enum bool[Args.length] argIsRef = collectIsRef!args;
+        return applyDispatch!(fn, T, argIsRef, true, Args)(obj, args);
     }
     else
     {
@@ -340,7 +515,15 @@ template byUDA(alias Attr)
 template hasExtract(T, string name, Args...)
 {
     static if (Args.length == 0)
-        enum bool hasExtract = bestHits(queryNameHits!(T, name)).length == 1;
+    {
+        alias Root = TargetRoot!T;
+        static if (is(Root == void))
+            enum bool hasExtract = false;
+        else static if (!RelIndex!Root.anyOpDispatch && isIdentStr(name))
+            enum bool hasExtract = __traits(hasMember, NameScope!Root, "n_" ~ name);
+        else
+            enum bool hasExtract = bestHits(queryNameHits!(T, name)).length == 1;
+    }
     else
     {
         private static bool _check()
@@ -353,7 +536,33 @@ template hasExtract(T, string name, Args...)
 }
 
 /// Ditto, for exact type queries.
-enum bool hasExtract(T, Target) = bestHits(queryTypeHits!(T, Target)).length == 1;
+template hasExtract(T, Target)
+{
+    static if (is(Target == FastUnqual!Target))
+    {
+        static if (is(FastUnqual!T == Target))
+            enum bool hasExtract = true;
+        else
+        {
+            alias Root = TargetRoot!T;
+            static if (is(Root == void))
+                enum bool hasExtract = false;
+            else static if (!isAggregate!(FastUnqual!T) && is(Root == Target))
+            {
+                static if (__traits(compiles, __traits(getAliasThis, Root)) && __traits(getAliasThis, Root).length > 0)
+                    enum bool hasExtract = bestHits(queryTypeHits!(T, Target)).length == 1;
+                else
+                    enum bool hasExtract = true;
+            }
+            else static if (isIdentStr(Target.mangleof))
+                enum bool hasExtract = __traits(hasMember, TypeScope!Root, "t_" ~ Target.mangleof);
+            else
+                enum bool hasExtract = bestHits(queryTypeHits!(T, Target)).length == 1;
+        }
+    }
+    else
+        enum bool hasExtract = bestHits(queryTypeHits!(T, Target)).length == 1;
+}
 
 /// Ditto, for predicate queries.
 template hasExtract(T, alias Pred)
@@ -698,8 +907,7 @@ private struct IndexEntry
     string name;         // member name (empty for ptrDeref)
     string unqualMangle; // Unqual!FieldType.mangleof (empty for extraZeroArg)
     string expr;         // relative expression (starts with `.` or uses `$`)
-    string display;      // relative human-readable path
-    string ownerExpr;    // relative expression of the owning container (for tupleof symbol lookup in Pred)
+    string display;      // null => identical to `expr` (populated only when display differs, e.g. shadowed base)
     int tupleIdx;        // index in `owner.tupleof` (>= 0 only for `EntryKind.field`, else -1)
     int nameDepth;       // depth for name lookup (-1 if not eligible for name lookup)
     int typeDepth;       // depth for type/pred lookup (-1 if not eligible for type/pred lookup)
@@ -709,7 +917,7 @@ private struct IndexEntry
 private struct ContainerEntry
 {
     string expr;      // relative expression of container (`""` for self, `".transform"`, etc.)
-    string display;   // relative display path
+    string display;   // null => identical to `expr`
     int depth;        // nameDepth of members directly on this container
     bool hasOpDispatch;
 }
@@ -721,10 +929,65 @@ private struct TypeIndex
     bool anyOpDispatch;
 }
 
-/// Merge a child aggregate's cached `TypeIndex` into `idx` (module-level CTFE helper:
-/// analyzed once for the whole compilation, zero per-field string mixins, `-betterC` clean).
+private struct IndexBuilder
+{
+    IndexEntry[] entries;
+    size_t entryLen;
+    ContainerEntry[] containers;
+    size_t contLen;
+    bool anyOpDispatch;
+}
+
+private void pushEntry(ref IndexBuilder b, IndexEntry e)
+{
+    if (__ctfe)
+    {
+        if (b.entryLen == b.entries.length)
+            b.entries.length = b.entries.length == 0 ? 16 : b.entries.length * 2;
+        b.entries[b.entryLen++] = e;
+    }
+}
+
+private void pushContainer(ref IndexBuilder b, ContainerEntry c)
+{
+    if (__ctfe)
+    {
+        if (b.contLen == b.containers.length)
+            b.containers.length = b.containers.length == 0 ? 8 : b.containers.length * 2;
+        b.containers[b.contLen++] = c;
+    }
+}
+
+private string entryDisplay(const(IndexEntry) e)
+{
+    return e.display.length > 0 ? e.display : e.expr;
+}
+
+private string containerDisplay(const(ContainerEntry) c)
+{
+    return c.display.length > 0 ? c.display : c.expr;
+}
+
+/// Derive the owning container relative expression for an `EntryKind.field` entry
+/// on demand (e.g. `".a.b.pos"` -> `".a.b"`, `".pos"` -> `""`, `"upcastBase!1($).x"` -> `"upcastBase!1($)"`).
+private string entryOwnerExpr(string relExpr)
+{
+    if (__ctfe)
+    {
+        for (size_t i = relExpr.length; i > 0; i--)
+        {
+            if (relExpr[i - 1] == '.')
+                return relExpr[0 .. i - 1];
+        }
+        return "";
+    }
+    return null;
+}
+
+/// Merge a child aggregate's cached `TypeIndex` into `b` using pre-sized geometric buffers
+/// (eliminates quadratic CTFE array reallocation and redundant display/owner string copies).
 private void mergeChildIndex(
-    ref TypeIndex idx,
+    ref IndexBuilder b,
     const(TypeIndex) sub,
     string stepExpr,
     string stepDisp,
@@ -733,32 +996,63 @@ private void mergeChildIndex(
 {
     if (__ctfe)
     {
-        if (sub.anyOpDispatch) idx.anyOpDispatch = true;
-        foreach (c; sub.containers)
+        if (sub.anyOpDispatch) b.anyOpDispatch = true;
+        immutable bool customDisp = (stepDisp.length > 0);
+        string effStepDisp = customDisp ? stepDisp : stepExpr;
+
+        if (sub.containers.length > 0)
         {
-            string ce = (c.expr.length == 0) ? stepExpr
-                : (c.expr[0] == '.' ? (stepExpr ~ c.expr) : combineExpr(stepExpr, c.expr));
-            string cd = (c.display.length == 0) ? stepDisp
-                : (c.display[0] == '.' ? (stepDisp ~ c.display) : combineDisp(stepDisp, c.display));
-            idx.containers ~= ContainerEntry(ce, cd, c.depth + nameDelta, c.hasOpDispatch);
+            size_t needC = b.contLen + sub.containers.length;
+            if (needC > b.containers.length)
+            {
+                size_t capC = b.containers.length == 0 ? 8 : b.containers.length;
+                while (capC < needC) capC *= 2;
+                b.containers.length = capC;
+            }
+            foreach (c; sub.containers)
+            {
+                string ce = (c.expr.length == 0) ? stepExpr
+                    : (c.expr[0] == '.' ? (stepExpr ~ c.expr) : combineExpr(stepExpr, c.expr));
+                string cd = null;
+                if (customDisp || c.display.length > 0)
+                {
+                    string cdisp = c.display.length > 0 ? c.display : c.expr;
+                    cd = (cdisp.length == 0) ? effStepDisp
+                        : (cdisp[0] == '.' ? (effStepDisp ~ cdisp) : combineDisp(effStepDisp, cdisp));
+                }
+                b.containers[b.contLen++] = ContainerEntry(ce, cd, c.depth + nameDelta, c.hasOpDispatch);
+            }
         }
-        foreach (e; sub.entries)
+
+        if (sub.entries.length > 0)
         {
-            string ee = (e.expr.length > 0 && e.expr[0] == '.') ? (stepExpr ~ e.expr) : combineExpr(stepExpr, e.expr);
-            string ed = (e.display.length > 0 && e.display[0] == '.') ? (stepDisp ~ e.display) : combineDisp(stepDisp, e.display);
-            string oe = (e.ownerExpr.length == 0) ? stepExpr
-                : (e.ownerExpr[0] == '.' ? (stepExpr ~ e.ownerExpr) : combineExpr(stepExpr, e.ownerExpr));
-            idx.entries ~= IndexEntry(
-                e.name,
-                e.unqualMangle,
-                ee,
-                ed,
-                oe,
-                e.tupleIdx,
-                e.nameDepth >= 0 ? (e.nameDepth + nameDelta) : -1,
-                e.typeDepth >= 0 ? (e.typeDepth + typeDelta) : -1,
-                e.kind
-            );
+            size_t needE = b.entryLen + sub.entries.length;
+            if (needE > b.entries.length)
+            {
+                size_t capE = b.entries.length == 0 ? 16 : b.entries.length;
+                while (capE < needE) capE *= 2;
+                b.entries.length = capE;
+            }
+            foreach (e; sub.entries)
+            {
+                string ee = (e.expr.length > 0 && e.expr[0] == '.') ? (stepExpr ~ e.expr) : combineExpr(stepExpr, e.expr);
+                string ed = null;
+                if (customDisp || e.display.length > 0)
+                {
+                    string edisp = e.display.length > 0 ? e.display : e.expr;
+                    ed = (edisp.length > 0 && edisp[0] == '.') ? (effStepDisp ~ edisp) : combineDisp(effStepDisp, edisp);
+                }
+                b.entries[b.entryLen++] = IndexEntry(
+                    e.name,
+                    e.unqualMangle,
+                    ee,
+                    ed,
+                    e.tupleIdx,
+                    e.nameDepth >= 0 ? (e.nameDepth + nameDelta) : -1,
+                    e.typeDepth >= 0 ? (e.typeDepth + typeDelta) : -1,
+                    e.kind
+                );
+            }
         }
     }
 }
@@ -774,83 +1068,97 @@ private template RelIndex(U, Visited...)
     enum TypeIndex RelIndex = () {
         if (__ctfe)
         {
-            TypeIndex idx;
+            IndexBuilder b;
             enum bool selfOpDisp = __traits(hasMember, U, "opDispatch");
-            idx.containers ~= ContainerEntry("", "", 0, selfOpDisp);
-            idx.anyOpDispatch = selfOpDisp;
+            pushContainer(b, ContainerEntry("", null, 0, selfOpDisp));
+            b.anyOpDispatch = selfOpDisp;
 
             enum bool isClassU = is(U == class);
+            enum bool _hasAliasThisU = __traits(compiles, __traits(getAliasThis, U)) &&
+                                       __traits(getAliasThis, U).length > 0;
             string[] seenFields;
             string[] aliasThisNames;
+            string[] hiddenNames; // non-public/export fields: not candidates, not traversed, hide nothing
 
             // 1. Direct `alias this` on U (subtype projection: nameDelta = 1, typeDepth = 1)
-            static if (__traits(compiles, __traits(getAliasThis, U)))
+            static if (_hasAliasThisU)
             {
                 static foreach (atName; __traits(getAliasThis, U))
                 {{
-                    alias AT = AliasThisType!(U, atName);
-                    static if (!is(AT == void))
+                    static if (__traits(compiles, __traits(getVisibility, __traits(getMember, U, atName))))
+                        enum bool atVisible = __traits(getVisibility, __traits(getMember, U, atName)) == "public" ||
+                                              __traits(getVisibility, __traits(getMember, U, atName)) == "export";
+                    else
+                        enum bool atVisible = true;
+
+                    static if (atVisible)
                     {
-                        alias UAT = FastUnqual!AT;
-                        enum string stepExpr = "." ~ atName;
-                        aliasThisNames ~= atName;
-
-                        int foundIdx = -1;
-                        enum bool nestedSelf = __traits(isNested, U);
-                        enum size_t selfLimit = nestedSelf ? (U.tupleof.length - 1) : U.tupleof.length;
-                        static foreach (ti; 0 .. selfLimit)
+                        alias AT = AliasThisType!(U, atName);
+                        static if (!is(AT == void))
                         {
-                            static if (__traits(identifier, U.tupleof[ti]) == atName)
-                                foundIdx = cast(int) ti;
-                        }
+                            alias UAT = FastUnqual!AT;
+                            enum string stepExpr = "." ~ atName;
+                            aliasThisNames ~= atName;
 
-                        idx.entries ~= IndexEntry(
-                            atName,
-                            UAT.mangleof,
-                            stepExpr,
-                            stepExpr,
-                            "",
-                            foundIdx,
-                            0, // direct member of U
-                            1, // subtype projection beats ordinary fields (depth 2)
-                            foundIdx >= 0 ? EntryKind.field : EntryKind.aliasThisVal
-                        );
-
-                        static if (is(UAT == struct) || is(UAT == union))
-                        {
-                            static if (Visited.length == 0 && __traits(hasMember, U, atName) &&
-                                       is(typeof(__traits(getMember, U.init, atName))))
+                            int foundIdx = -1;
+                            enum bool nestedSelf = __traits(isNested, U);
+                            enum size_t selfLimit = nestedSelf ? (U.tupleof.length - 1) : U.tupleof.length;
+                            static foreach (ti, alias atField; U.tupleof)
                             {
-                                static if (!is(UAT == U))
-                                    mergeChildIndex(idx, RelIndex!UAT, stepExpr, stepExpr, 1, 2);
+                                static if (ti < selfLimit && __traits(identifier, atField) == atName)
+                                    foundIdx = cast(int) ti;
                             }
-                            else static if (!containsType!(UAT, U, Visited))
-                                mergeChildIndex(idx, RelIndex!(UAT, U, Visited), stepExpr, stepExpr, 1, 2);
-                        }
-                        else static if (is(UAT == class) || is(UAT == interface))
-                        {
-                            static if (!containsType!(UAT, U, Visited))
-                                mergeChildIndex(idx, RelIndex!(UAT, U, Visited), stepExpr, stepExpr, 1, 2);
-                        }
-                        else static if (is(UAT == _AP*, _AP) && (is(_AP == struct) || is(_AP == union) || is(_AP == class) || is(_AP == interface)))
-                        {
-                            alias PT = FastUnqual!_AP;
-                            static if (!containsType!(PT, U, Visited))
+
+                            pushEntry(b, IndexEntry(
+                                atName,
+                                UAT.mangleof,
+                                stepExpr,
+                                null,
+                                foundIdx,
+                                0, // direct member of U
+                                1, // subtype projection beats ordinary fields (depth 2)
+                                foundIdx >= 0 ? EntryKind.field : EntryKind.aliasThisVal
+                            ));
+
+                            static if (is(UAT == struct) || is(UAT == union))
                             {
-                                idx.entries ~= IndexEntry(
-                                    "",
-                                    PT.mangleof,
-                                    "(*$" ~ stepExpr ~ ")",
-                                    "(*$" ~ stepExpr ~ ")",
-                                    "",
-                                    -1,
-                                    -1,
-                                    3,
-                                    EntryKind.ptrDeref
-                                );
-                                mergeChildIndex(idx, RelIndex!(PT, U, Visited), stepExpr, stepExpr, 1, 2);
+                                static if (Visited.length == 0 && __traits(hasMember, U, atName) &&
+                                           is(typeof(__traits(getMember, U.init, atName))))
+                                {
+                                    static if (!is(UAT == U))
+                                        mergeChildIndex(b, RelIndex!UAT, stepExpr, null, 1, 2);
+                                }
+                                else static if (!containsType!(UAT, U, Visited))
+                                    mergeChildIndex(b, RelIndex!(UAT, U, Visited), stepExpr, null, 1, 2);
+                            }
+                            else static if (is(UAT == class) || is(UAT == interface))
+                            {
+                                static if (!containsType!(UAT, U, Visited))
+                                    mergeChildIndex(b, RelIndex!(UAT, U, Visited), stepExpr, null, 2, 3);
+                            }
+                            else static if (is(UAT == _AP*, _AP) && (is(_AP == struct) || is(_AP == union) || is(_AP == class) || is(_AP == interface)))
+                            {
+                                alias PT = FastUnqual!_AP;
+                                static if (!containsType!(PT, U, Visited))
+                                {
+                                    pushEntry(b, IndexEntry(
+                                        "",
+                                        PT.mangleof,
+                                        "(*$" ~ stepExpr ~ ")",
+                                        null,
+                                        -1,
+                                        -1,
+                                        3,
+                                        EntryKind.ptrDeref
+                                    ));
+                                    mergeChildIndex(b, RelIndex!(PT, U, Visited), stepExpr, null, 2, 3);
+                                }
                             }
                         }
+                    }
+                    else
+                    {
+                        hiddenNames ~= atName;
                     }
                 }}
             }
@@ -867,8 +1175,8 @@ private template RelIndex(U, Visited...)
                     return true;
                 else
                 {
-                    static foreach (_si; 0 .. uLim)
-                        static if (!__traits(hasMember, U, __traits(identifier, U.tupleof[_si])))
+                    static foreach (_si, alias _sf; U.tupleof)
+                        static if (_si < uLim && !__traits(hasMember, U, __traits(identifier, _sf)))
                             return true;
                     return false;
                 }
@@ -879,12 +1187,16 @@ private template RelIndex(U, Visited...)
             {{
                 enum bool isNestedCur = __traits(isNested, CurC);
                 enum size_t limit = isNestedCur ? (CurC.tupleof.length - 1) : CurC.tupleof.length;
+                if (b.entryLen + limit > b.entries.length)
+                    b.entries.length = b.entryLen + limit + 8;
 
-                foreach (i, F; typeof(CurC.tupleof))
-                {
-                    static if (i < limit)
+                static foreach (i, alias curField; CurC.tupleof)
+                {{
+                    static if (i < limit && (__traits(getVisibility, curField) == "public" ||
+                                             __traits(getVisibility, curField) == "export"))
                     {
-                        enum fname = __traits(identifier, CurC.tupleof[i]);
+                        alias F = typeof(curField);
+                        enum fname = __traits(identifier, curField);
                         alias UF = FastUnqual!F;
                         enum bool addressable = __traits(hasMember, CurC, fname);
 
@@ -893,7 +1205,11 @@ private template RelIndex(U, Visited...)
                         else
                             enum bool shadowed = false;
 
-                        bool viaAliasThis = !shadowed && (baseSteps == 0) && (aliasThisNames.length > 0) && containsName(aliasThisNames, fname);
+                        static if (_hasAliasThisU && baseSteps == 0)
+                            bool viaAliasThis = !shadowed && (aliasThisNames.length > 0) && containsName(aliasThisNames, fname);
+                        else
+                            enum bool viaAliasThis = false;
+
                         static if (_trackSeen)
                         {
                             if (!shadowed)
@@ -902,84 +1218,123 @@ private template RelIndex(U, Visited...)
 
                         static if (isClassU && baseSteps > 0)
                         {
-                            string ownerExpr = shadowed ? ("upcastBase!" ~ sizeToStr(baseSteps) ~ "($)") : "";
                             string stepExpr;
                             string stepDisp;
                             static if (addressable)
                             {
                                 stepExpr = shadowed ? ("upcastBase!" ~ sizeToStr(baseSteps) ~ "($)." ~ fname) : ("." ~ fname);
-                                stepDisp = shadowed ? (".(" ~ CurC.stringof ~ ")." ~ fname) : ("." ~ fname);
+                                stepDisp = shadowed ? (".(" ~ CurC.stringof ~ ")." ~ fname) : null;
                             }
                             else
                             {
                                 enum idxStr = i.stringof;
                                 stepExpr = shadowed ? ("upcastBase!" ~ sizeToStr(baseSteps) ~ "($).tupleof[" ~ idxStr ~ "]") : (".tupleof[" ~ idxStr ~ "]");
-                                stepDisp = shadowed ? (".(" ~ CurC.stringof ~ ").tupleof[" ~ idxStr ~ "]") : (".tupleof[" ~ idxStr ~ "]");
+                                stepDisp = shadowed ? (".(" ~ CurC.stringof ~ ").tupleof[" ~ idxStr ~ "]") : null;
                             }
                         }
                         else
                         {
-                            enum string ownerExpr = "";
+                            enum string stepDisp = null;
                             static if (addressable)
-                            {
                                 enum string stepExpr = "." ~ fname;
-                                enum string stepDisp = "." ~ fname;
-                            }
                             else
-                            {
                                 enum string stepExpr = ".tupleof[" ~ i.stringof ~ "]";
-                                enum string stepDisp = ".tupleof[" ~ i.stringof ~ "]";
-                            }
                         }
 
-                        if (!viaAliasThis)
+                        static if (!(_hasAliasThisU && baseSteps == 0))
                         {
-                            idx.entries ~= IndexEntry(
+                            pushEntry(b, IndexEntry(
                                 fname,
                                 UF.mangleof,
                                 stepExpr,
                                 stepDisp,
-                                ownerExpr,
                                 cast(int) i,
                                 shadowed ? -1 : 0,
                                 2,
                                 EntryKind.field
-                            );
+                            ));
 
                             static if (is(UF == struct) || is(UF == union))
                             {
                                 static if (Visited.length == 0)
-                                    mergeChildIndex(idx, RelIndex!UF, stepExpr, stepDisp, 2, 2);
+                                    mergeChildIndex(b, RelIndex!UF, stepExpr, stepDisp, 2, 2);
                                 else static if (!containsType!(UF, U, Visited))
-                                    mergeChildIndex(idx, RelIndex!(UF, U, Visited), stepExpr, stepDisp, 2, 2);
+                                    mergeChildIndex(b, RelIndex!(UF, U, Visited), stepExpr, stepDisp, 2, 2);
                             }
                             else static if (is(UF == class) || is(UF == interface))
                             {
                                 static if (!containsType!(UF, U, Visited))
-                                    mergeChildIndex(idx, RelIndex!(UF, U, Visited), stepExpr, stepDisp, 2, 2);
+                                    mergeChildIndex(b, RelIndex!(UF, U, Visited), stepExpr, stepDisp, 3, 3);
                             }
                             else static if (is(UF == _P*, _P) && (is(_P == struct) || is(_P == union) || is(_P == class) || is(_P == interface)))
                             {
                                 alias PT = FastUnqual!_P;
                                 static if (!containsType!(PT, U, Visited))
                                 {
-                                    idx.entries ~= IndexEntry(
+                                    pushEntry(b, IndexEntry(
                                         "",
                                         PT.mangleof,
                                         "(*" ~ combineExpr("$", stepExpr) ~ ")",
-                                        "(*" ~ combineDisp("$", stepDisp) ~ ")",
-                                        "",
+                                        stepDisp.length > 0 ? ("(*" ~ combineDisp("$", stepDisp) ~ ")") : null,
                                         -1,
                                         -1,
                                         3,
                                         EntryKind.ptrDeref
-                                    );
-                                    mergeChildIndex(idx, RelIndex!(PT, U, Visited), stepExpr, stepDisp, 2, 2);
+                                    ));
+                                    mergeChildIndex(b, RelIndex!(PT, U, Visited), stepExpr, stepDisp, 3, 3);
+                                }
+                            }
+                        }
+                        else if (!viaAliasThis)
+                        {
+                            pushEntry(b, IndexEntry(
+                                fname,
+                                UF.mangleof,
+                                stepExpr,
+                                stepDisp,
+                                cast(int) i,
+                                shadowed ? -1 : 0,
+                                2,
+                                EntryKind.field
+                            ));
+
+                            static if (is(UF == struct) || is(UF == union))
+                            {
+                                static if (Visited.length == 0)
+                                    mergeChildIndex(b, RelIndex!UF, stepExpr, stepDisp, 2, 2);
+                                else static if (!containsType!(UF, U, Visited))
+                                    mergeChildIndex(b, RelIndex!(UF, U, Visited), stepExpr, stepDisp, 2, 2);
+                            }
+                            else static if (is(UF == class) || is(UF == interface))
+                            {
+                                static if (!containsType!(UF, U, Visited))
+                                    mergeChildIndex(b, RelIndex!(UF, U, Visited), stepExpr, stepDisp, 3, 3);
+                            }
+                            else static if (is(UF == _P*, _P) && (is(_P == struct) || is(_P == union) || is(_P == class) || is(_P == interface)))
+                            {
+                                alias PT = FastUnqual!_P;
+                                static if (!containsType!(PT, U, Visited))
+                                {
+                                    pushEntry(b, IndexEntry(
+                                        "",
+                                        PT.mangleof,
+                                        "(*" ~ combineExpr("$", stepExpr) ~ ")",
+                                        stepDisp.length > 0 ? ("(*" ~ combineDisp("$", stepDisp) ~ ")") : null,
+                                        -1,
+                                        -1,
+                                        3,
+                                        EntryKind.ptrDeref
+                                    ));
+                                    mergeChildIndex(b, RelIndex!(PT, U, Visited), stepExpr, stepDisp, 3, 3);
                                 }
                             }
                         }
                     }
-                }
+                    else static if (i < limit)
+                    {
+                        hiddenNames ~= __traits(identifier, curField);
+                    }
+                }}
 
                 // 3. Extra 0-arg non-field members on U (methods, @property, aliases, enums, static vars).
                 // Pure compile-time gate: ZERO `isZeroArgMember` instantiations on pure-data ECS structs!
@@ -991,21 +1346,21 @@ private template RelIndex(U, Visited...)
                                    mname != "__xdtor" && mname != "__postblit" && mname != "__xpostblit" &&
                                    mname != "opAssign" && mname != "Monitor" && mname != "factory")
                         {
-                            if (!containsName(seenFields, mname) && !containsName(aliasThisNames, mname))
+                            if (!containsName(seenFields, mname) && !containsName(aliasThisNames, mname) &&
+                                !containsName(hiddenNames, mname))
                             {
                                 static if (isZeroArgMember!(U, mname))
                                 {
-                                    idx.entries ~= IndexEntry(
+                                    pushEntry(b, IndexEntry(
                                         mname,
                                         "",
                                         "." ~ mname,
-                                        "." ~ mname,
-                                        "",
+                                        null,
                                         -1,
                                         0,
                                         -1,
                                         EntryKind.extraZeroArg
-                                    );
+                                    ));
                                 }
                             }
                         }
@@ -1013,10 +1368,187 @@ private template RelIndex(U, Visited...)
                 }
             }}
 
-            return idx;
+            return TypeIndex(b.entries[0 .. b.entryLen], b.containers[0 .. b.contLen], b.anyOpDispatch);
         }
         return TypeIndex.init;
     }();
+}
+
+// ---------------------------------------------------------------------------
+// Pre-Ranked Compiler-Table Scopes (`NameScope!U`, `TypeScope!U`)
+// ---------------------------------------------------------------------------
+
+private bool isIdentStr(string s)
+{
+    if (__ctfe)
+    {
+        if (s.length == 0) return false;
+        foreach (char c; s)
+        {
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '_'))
+                return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+/// Rank all entries in `entries` once per type (O(N) native CTFE AA in normal D;
+/// O(N) open-addressing FNV-1a in `-betterC`) and emit `enum n_<key>="...";` /
+/// `enum t_<mangle>="...";` declarations into a single pre-sized buffer.
+private string buildScopeCode(const(IndexEntry)[] entries, bool byType)
+{
+    if (__ctfe)
+    {
+        if (entries.length == 0) return "";
+
+        struct RankSlot
+        {
+            string key;
+            string bestRel;
+            int bestDepth;
+            int count;
+        }
+
+        RankSlot[] slots;
+        slots.length = entries.length;
+        size_t nSlots = 0;
+
+        version (D_BetterC)
+        {
+            size_t cap = 16;
+            while (cap < entries.length * 2) cap *= 2;
+            size_t mask = cap - 1;
+            int[] table;
+            table.length = cap; // 0 = empty, stored as (slotIdx + 1)
+
+            foreach (e; entries)
+            {
+                int d = byType ? e.typeDepth : e.nameDepth;
+                if (d < 0) continue;
+                string key = byType ? e.unqualMangle : e.name;
+                if (key.length == 0) continue;
+                uint h = 2166136261u;
+                foreach (ubyte ch; cast(const(ubyte)[]) key)
+                    h = (h ^ ch) * 16777619u;
+                size_t bi = h & mask;
+                int found = -1;
+                while (table[bi] != 0)
+                {
+                    int si = table[bi] - 1;
+                    if (slots[si].key == key) { found = si; break; }
+                    bi = (bi + 1) & mask;
+                }
+                if (found < 0)
+                {
+                    slots[nSlots] = RankSlot(key, e.expr, d, 1);
+                    table[bi] = cast(int)(nSlots + 1);
+                    nSlots++;
+                }
+                else
+                {
+                    if (d < slots[found].bestDepth)
+                    {
+                        slots[found].bestDepth = d;
+                        slots[found].bestRel = e.expr;
+                        slots[found].count = 1;
+                    }
+                    else if (d == slots[found].bestDepth && e.expr != slots[found].bestRel)
+                    {
+                        slots[found].count++;
+                    }
+                }
+            }
+        }
+        else
+        {
+            size_t[string] map;
+            foreach (e; entries)
+            {
+                int d = byType ? e.typeDepth : e.nameDepth;
+                if (d < 0) continue;
+                string key = byType ? e.unqualMangle : e.name;
+                if (key.length == 0) continue;
+                if (auto p = key in map)
+                {
+                    size_t si = *p;
+                    if (d < slots[si].bestDepth)
+                    {
+                        slots[si].bestDepth = d;
+                        slots[si].bestRel = e.expr;
+                        slots[si].count = 1;
+                    }
+                    else if (d == slots[si].bestDepth && e.expr != slots[si].bestRel)
+                    {
+                        slots[si].count++;
+                    }
+                }
+                else
+                {
+                    map[key] = nSlots;
+                    slots[nSlots++] = RankSlot(key, e.expr, d, 1);
+                }
+            }
+        }
+
+        immutable string prefix = byType ? "enum t_" : "enum n_";
+        size_t totalChars = 0;
+        size_t nw = 0;
+        foreach (si; 0 .. nSlots)
+        {
+            if (slots[si].count != 1) continue;
+            string key = slots[si].key;
+            if (byType && !isIdentStr(key)) continue;
+            string rel = slots[si].bestRel;
+            if (rel.length > 0 && rel[0] == '.')
+            {
+                // Avoid intermediate `"obj" ~ rel` allocation: write `"=\"obj"` + rel directly!
+                slots[nw] = RankSlot(key, rel, 1, 1);
+                totalChars += prefix.length + key.length + 5 + rel.length + 3;
+            }
+            else
+            {
+                string fullExpr = combineExpr("obj", rel);
+                slots[nw] = RankSlot(key, fullExpr, 0, 1);
+                totalChars += prefix.length + key.length + 2 + fullExpr.length + 3;
+            }
+            nw++;
+        }
+
+        if (nw == 0) return "";
+        char[] buf;
+        buf.length = totalChars;
+        size_t pos = 0;
+        foreach (wi; 0 .. nw)
+        {
+            auto w = slots[wi];
+            buf[pos .. pos + prefix.length] = prefix[]; pos += prefix.length;
+            buf[pos .. pos + w.key.length] = w.key[]; pos += w.key.length;
+            if (w.bestDepth == 1)
+            {
+                buf[pos .. pos + 5] = "=\"obj"; pos += 5;
+            }
+            else
+            {
+                buf[pos .. pos + 2] = "=\""; pos += 2;
+            }
+            buf[pos .. pos + w.bestRel.length] = w.bestRel[]; pos += w.bestRel.length;
+            buf[pos .. pos + 3] = "\";\n"; pos += 3;
+        }
+        return cast(string) buf;
+    }
+    return "";
+}
+
+private struct NameScope(U)
+{
+    mixin(buildScopeCode(RelIndex!U.entries, false));
+}
+
+private struct TypeScope(U)
+{
+    mixin(buildScopeCode(RelIndex!U.entries, true));
 }
 
 private template TargetRoot(T)
@@ -1086,7 +1618,7 @@ private Hit[] lookupNameEntries(const(IndexEntry)[] entries, string name)
         foreach (e; entries)
         {
             if (e.nameDepth >= 0 && e.name == name)
-                hits ~= Hit(combineExpr("obj", e.expr), combineDisp("", e.display), e.nameDepth);
+                hits ~= Hit(combineExpr("obj", e.expr), combineDisp("", entryDisplay(e)), e.nameDepth);
         }
         return hits;
     }
@@ -1101,7 +1633,7 @@ private Hit[] lookupTypeEntries(const(IndexEntry)[] entries, string wantMangle)
         foreach (e; entries)
         {
             if (e.typeDepth >= 0 && e.unqualMangle == wantMangle)
-                hits ~= Hit(combineExpr("obj", e.expr), combineDisp("", e.display), e.typeDepth);
+                hits ~= Hit(combineExpr("obj", e.expr), combineDisp("", entryDisplay(e)), e.typeDepth);
         }
         return hits;
     }
@@ -1129,7 +1661,7 @@ private FastLookup fastResolveName(const(IndexEntry)[] entries, string typeName,
             if (count == 0 || e.nameDepth < bestDepth)
             {
                 bestExpr = combineExpr("obj", e.expr);
-                bestDisp = combineDisp("", e.display);
+                bestDisp = combineDisp("", entryDisplay(e));
                 bestDepth = e.nameDepth;
                 count = 1;
             }
@@ -1147,7 +1679,7 @@ private FastLookup fastResolveName(const(IndexEntry)[] entries, string typeName,
             string msg = "`" ~ name ~ "` is ambiguous in " ~ typeName ~ ":";
             foreach (e; entries)
                 if (e.nameDepth == bestDepth && e.name == name)
-                    msg ~= "\n  " ~ combineDisp("", e.display);
+                    msg ~= "\n  " ~ combineDisp("", entryDisplay(e));
             return FastLookup(Hit.init, msg);
         }
         return FastLookup(Hit(bestExpr, bestDisp, bestDepth), null);
@@ -1179,7 +1711,7 @@ private FastLookup fastResolveType(const(IndexEntry)[] entries, string typeName,
             if (count == 0 || e.typeDepth < bestDepth)
             {
                 bestExpr = combineExpr("obj", e.expr);
-                bestDisp = combineDisp("", e.display);
+                bestDisp = combineDisp("", entryDisplay(e));
                 bestDepth = e.typeDepth;
                 count = 1;
             }
@@ -1199,12 +1731,50 @@ private FastLookup fastResolveType(const(IndexEntry)[] entries, string typeName,
                 msg ~= "\n  (*)";
             foreach (e; entries)
                 if (e.typeDepth == bestDepth && e.unqualMangle == wantMangle)
-                    msg ~= "\n  " ~ combineDisp("", e.display);
+                    msg ~= "\n  " ~ combineDisp("", entryDisplay(e));
             return FastLookup(Hit.init, msg);
         }
         return FastLookup(Hit(bestExpr, bestDisp, bestDepth), null);
     }
     return FastLookup.init;
+}
+
+/// Fast zero-CTFE expression resolution for name queries via `NameScope!Root`.
+private template resolveNameExpr(T, string name)
+{
+    alias Root = TargetRoot!T;
+    static if (!is(Root == void) && !RelIndex!Root.anyOpDispatch &&
+               __traits(hasMember, NameScope!Root, "n_" ~ name))
+        enum string resolveNameExpr = __traits(getMember, NameScope!Root, "n_" ~ name);
+    else
+        enum string resolveNameExpr = resolveName!(T, name).expr;
+}
+
+/// Fast zero-CTFE expression resolution for unqualified type queries via `TypeScope!Root`.
+private template resolveTypeExpr(T, Target)
+{
+    static if (is(Target == FastUnqual!Target))
+    {
+        static if (is(FastUnqual!T == Target))
+            enum string resolveTypeExpr = "obj";
+        else
+        {
+            alias Root = TargetRoot!T;
+            static if (!is(Root == void) && !isAggregate!(FastUnqual!T) && is(Root == Target))
+            {
+                static if (__traits(compiles, __traits(getAliasThis, Root)) && __traits(getAliasThis, Root).length > 0)
+                    enum string resolveTypeExpr = resolveType!(T, Target).expr;
+                else
+                    enum string resolveTypeExpr = "(*obj)";
+            }
+            else static if (!is(Root == void) && __traits(hasMember, TypeScope!Root, "t_" ~ Target.mangleof))
+                enum string resolveTypeExpr = __traits(getMember, TypeScope!Root, "t_" ~ Target.mangleof);
+            else
+                enum string resolveTypeExpr = resolveType!(T, Target).expr;
+        }
+    }
+    else
+        enum string resolveTypeExpr = resolveType!(T, Target).expr;
 }
 
 // ---------------------------------------------------------------------------
@@ -1233,7 +1803,7 @@ private template resolveName(T, string name)
                 T.stringof ~ " has no member named `" ~ name ~ "`");
             static assert(hits.length == 1,
                 "`" ~ name ~ "` is ambiguous in " ~ T.stringof ~ ":" ~ formatHits(hits));
-            enum Hit resolveName = hits[0];
+            enum Hit resolveName = hits.length == 1 ? hits[0] : Hit.init;
         }
     }
 }
@@ -1263,7 +1833,7 @@ private template queryNameHits(T, string name)
                         static if (c.hasOpDispatch)
                         {{
                             enum cExpr = combineExpr("obj", c.expr);
-                            enum cDisp = combineDisp("", c.display);
+                            enum cDisp = combineDisp("", containerDisplay(c));
                             static if (__traits(compiles, (ref T obj) {
                                 ((auto ref x) {})(mixin(cExpr ~ "." ~ name));
                             }))
@@ -1307,7 +1877,7 @@ private template queryCallResult(T, string name, alias argIsRef, Args...)
                 static foreach (c; idx.containers)
                 {{
                     enum cExpr = combineExpr("obj", c.expr);
-                    enum cDisp = combineDisp("", c.display);
+                    enum cDisp = combineDisp("", containerDisplay(c));
                     alias ContainerT = ExprType!(T, cExpr);
                     alias UC = FastUnqual!ContainerT;
                     static if (__traits(hasMember, UC, name) && !is(__traits(getMember, UC, name)))
@@ -1340,7 +1910,7 @@ private template resolveCall(T, string name, alias argIsRef, Args...)
     static assert(hits.length == 1,
         "call to `" ~ name ~ "` with " ~ Args.stringof ~ " is ambiguous in " ~
         T.stringof ~ ":" ~ formatHits(hits));
-    enum Hit resolveCall = hits[0];
+    enum Hit resolveCall = hits.length == 1 ? hits[0] : Hit.init;
 }
 
 // ---------------------------------------------------------------------------
@@ -1437,7 +2007,7 @@ private template resolveType(T, Target)
             T.stringof ~ " has no nested member of type `" ~ Target.stringof ~ "`");
         static assert(hits.length == 1,
             "type `" ~ Target.stringof ~ "` is ambiguous in " ~ T.stringof ~ ":" ~ formatHits(hits));
-        enum Hit resolveType = hits[0];
+        enum Hit resolveType = hits.length == 1 ? hits[0] : Hit.init;
     }
 }
 
@@ -1463,10 +2033,13 @@ private template evalTypePred(alias Pred, FieldT)
         enum bool evalTypePred = false;
 }
 
+private enum bool isNonTemplateCallable(alias sym) =
+    !__traits(isTemplate, sym) && isConcreteCallable!sym;
+
 private template queryPredHits(T, alias Pred)
 {
     alias Root = TargetRoot!T;
-    static if (is(Root == void))
+    static if (is(Root == void) || isNonTemplateCallable!Pred)
     {
         enum Hit[] queryPredHits = null;
     }
@@ -1482,10 +2055,10 @@ private template queryPredHits(T, alias Pred)
                     static if (e.typeDepth >= 0)
                     {{
                         enum fullExpr = combineExpr("obj", e.expr);
-                        enum fullDisp = combineDisp("", e.display);
+                        enum fullDisp = combineDisp("", entryDisplay(e));
                         static if (e.kind == EntryKind.field && e.tupleIdx >= 0)
                         {
-                            enum oExpr = combineExpr("obj", e.ownerExpr);
+                            enum oExpr = combineExpr("obj", entryOwnerExpr(e.expr));
                             alias OwnerT = FastUnqual!(ExprType!(Root, oExpr));
                             static if (isAggregate!(PointerTarget!OwnerT))
                                 alias OwnerAgg = PointerTarget!OwnerT;
@@ -1512,13 +2085,23 @@ private template queryPredHits(T, alias Pred)
 
 private template resolvePred(T, alias Pred)
 {
-    enum hits = bestHits(queryPredHits!(T, Pred));
-    static assert(hits.length != 0,
-        T.stringof ~ " has no nested field matching predicate `" ~ __traits(identifier, Pred) ~ "`");
-    static assert(hits.length == 1,
-        "predicate `" ~ __traits(identifier, Pred) ~ "` is ambiguous in " ~
-        T.stringof ~ ":" ~ formatHits(hits));
-    enum Hit resolvePred = hits[0];
+    static if (isNonTemplateCallable!Pred)
+    {
+        static assert(false,
+            "`Extract!" ~ __traits(identifier, Pred) ~ "` expects a compile-time predicate template, " ~
+            "not a callable function; did you mean `Apply!" ~ __traits(identifier, Pred) ~ "`?");
+        enum Hit resolvePred = Hit.init;
+    }
+    else
+    {
+        enum hits = bestHits(queryPredHits!(T, Pred));
+        static assert(hits.length != 0,
+            T.stringof ~ " has no nested field matching predicate `" ~ __traits(identifier, Pred) ~ "`");
+        static assert(hits.length == 1,
+            "predicate `" ~ __traits(identifier, Pred) ~ "` is ambiguous in " ~
+            T.stringof ~ ":" ~ formatHits(hits));
+        enum Hit resolvePred = hits.length == 1 ? hits[0] : Hit.init;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1569,9 +2152,9 @@ private string rewriteRowExpr(RowT)(string expr)
             string firstName = afterObj[0 .. dot];
             string rest = (dot < afterObj.length) ? afterObj[dot .. $] : "";
 
-            static foreach (ci; 0 .. RowT.tupleof.length)
+            static foreach (ci, alias _rf; RowT.tupleof)
             {
-                if (__traits(identifier, RowT.tupleof[ci]) == firstName)
+                if (__traits(identifier, _rf) == firstName)
                     return "obj.__colAt!" ~ sizeToStr(ci) ~ "()" ~ rest;
             }
         }
@@ -1581,10 +2164,10 @@ private string rewriteRowExpr(RowT)(string expr)
 }
 
 /// Public compile-time hook: resolve the D expression rooted at `"obj"` for `Target` on `T`.
-enum string extractTypeExpr(T, Target) = resolveType!(T, Target).expr;
+enum string extractTypeExpr(T, Target) = resolveTypeExpr!(T, Target);
 
 /// Public compile-time hook: resolve the D expression rooted at `"obj"` for `name` on `T`.
-enum string extractNameExpr(T, string name) = resolveName!(T, name).expr;
+enum string extractNameExpr(T, string name) = resolveNameExpr!(T, name);
 
 // ---------------------------------------------------------------------------
 // Multi-Match View (`ExtractView`)
@@ -1815,16 +2398,23 @@ if (isConcreteCallable!fn)
     static assert(nExt != size_t.max,
         "too many arguments (" ~ sizeToStr(ExtraArgs.length) ~ ") for `" ~ __traits(identifier, fn) ~ "`");
 
-    enum string[nExt] applyComponentExprs = () {
-        if (__ctfe)
-        {
-            string[nExt] exprs;
-            static foreach (i; 0 .. nExt)
-                exprs[i] = resolveType!(T, FastUnqual!(Params[i])).expr;
-            return exprs;
-        }
-        return (string[nExt]).init;
-    }();
+    static if (nExt == size_t.max)
+    {
+        enum string[] applyComponentExprs = null;
+    }
+    else
+    {
+        enum string[nExt] applyComponentExprs = () {
+            if (__ctfe)
+            {
+                string[nExt] exprs;
+                static foreach (i; 0 .. nExt)
+                    exprs[i] = resolveTypeExpr!(T, FastUnqual!(Params[i]));
+                return exprs;
+            }
+            return (string[nExt]).init;
+        }();
+    }
 }
 
 /// Resolve all overloads of `fn` if it is a module/aggregate overload set; otherwise just `Seq!(fn)`.
@@ -1879,9 +2469,9 @@ private template canApplyConcrete(T, alias ov, alias argIsRef, Args...)
                     {
                         if (i > 0) s ~= ", ";
                         static if (isRowRef!T)
-                            s ~= rewriteRowExpr!(FastUnqual!T.__ExtractRowType)(resolveType!(EffT, FastUnqual!(Params[i])).expr);
+                            s ~= rewriteRowExpr!(FastUnqual!T.__ExtractRowType)(resolveTypeExpr!(EffT, FastUnqual!(Params[i])));
                         else
-                            s ~= resolveType!(EffT, FastUnqual!(Params[i])).expr;
+                            s ~= resolveTypeExpr!(EffT, FastUnqual!(Params[i]));
                     }
                     static if (Args.length > 0)
                     {
@@ -1941,7 +2531,7 @@ private template queryTemplateApplyHits(T, alias tplFn, alias argIsRef, Args...)
                             enum effExpr = rewriteRowExpr!(FastUnqual!T.__ExtractRowType)(rawExpr);
                         else
                             enum effExpr = rawExpr;
-                        enum disp = combineDisp("", e.display);
+                        enum disp = combineDisp("", entryDisplay(e));
                         static if (__traits(compiles, (ref T obj) {
                             static if (Args.length == 0)
                                 mixin("tplFn(" ~ effExpr ~ ");");
@@ -2052,7 +2642,7 @@ private template checkApply(T, alias fn, alias argIsRef, Args...)
 }
 
 pragma(inline, true)
-private auto ref invokeConcrete(alias ov, T, alias argIsRef, Args...)(auto ref T obj, auto ref Args args)
+private auto ref invokeConcrete(alias ov, T, alias argIsRef, bool checkNulls, Args...)(auto ref T obj, auto ref Args args)
 {
     alias EffT = SelectRowOrSelf!T;
     alias Params = FnParamsOf!ov;
@@ -2061,31 +2651,76 @@ private auto ref invokeConcrete(alias ov, T, alias argIsRef, Args...)(auto ref T
         "cannot apply `" ~ __traits(identifier, ov) ~ "` to " ~ T.stringof ~
         " with extra argument types " ~ Args.stringof);
 
-    enum string callArgs = () {
-        if (__ctfe)
+    static if (nExt != size_t.max && nExt > 0)
+    {
+        enum string[nExt] extExprs = () {
+            if (__ctfe)
+            {
+                string[nExt] arr;
+                static foreach (i; 0 .. nExt)
+                {
+                    static if (isRowRef!T)
+                        arr[i] = rewriteRowExpr!(FastUnqual!T.__ExtractRowType)(resolveTypeExpr!(EffT, FastUnqual!(Params[i])));
+                    else
+                        arr[i] = resolveTypeExpr!(EffT, FastUnqual!(Params[i]));
+                }
+                return arr;
+            }
+            return (string[nExt]).init;
+        }();
+
+        enum string callArgs = () {
+            if (__ctfe)
+            {
+                string s;
+                foreach (i; 0 .. nExt)
+                {
+                    if (i > 0) s ~= ", ";
+                    s ~= extExprs[i];
+                }
+                static if (Args.length > 0)
+                    s ~= ", " ~ forwardArgList!(argIsRef)();
+                return s;
+            }
+            return null;
+        }();
+
+        static if (checkNulls)
         {
-            string s;
-            static foreach (i; 0 .. nExt)
+            enum string combinedGuard = () {
+                if (__ctfe)
+                {
+                    string g;
+                    static foreach (i; 0 .. nExt)
+                    {{
+                        enum string gi = nullGuardExpr!(T, extExprs[i]);
+                        static if (gi.length > 0)
+                        {
+                            if (g.length > 0) g ~= " && ";
+                            g ~= gi;
+                        }
+                    }}
+                    return g;
+                }
+                return null;
+            }();
+            static if (combinedGuard.length > 0)
             {
-                if (i > 0) s ~= ", ";
-                static if (isRowRef!T)
-                    s ~= rewriteRowExpr!(FastUnqual!T.__ExtractRowType)(resolveType!(EffT, FastUnqual!(Params[i])).expr);
-                else
-                    s ~= resolveType!(EffT, FastUnqual!(Params[i])).expr;
+                if (!mixin(combinedGuard))
+                    return false;
             }
-            static if (Args.length > 0)
-            {
-                s ~= ", " ~ forwardArgList!(argIsRef)();
-            }
-            return s;
+            mixin("ov(" ~ callArgs ~ ");");
+            return true;
         }
-        return null;
-    }();
-    return mixin("ov(" ~ callArgs ~ ")");
+        else
+        {
+            return mixin("ov(" ~ callArgs ~ ")");
+        }
+    }
 }
 
 pragma(inline, true)
-private auto ref invokeTemplate(alias tplFn, T, alias argIsRef, Args...)(auto ref T obj, auto ref Args args)
+private auto ref invokeTemplate(alias tplFn, T, alias argIsRef, bool checkNulls, Args...)(auto ref T obj, auto ref Args args)
 {
     enum hits = bestHits(queryTemplateApplyHits!(T, tplFn, argIsRef, Args));
     static assert(hits.length != 0,
@@ -2094,22 +2729,42 @@ private auto ref invokeTemplate(alias tplFn, T, alias argIsRef, Args...)(auto re
     static assert(hits.length == 1,
         "application of template `" ~ __traits(identifier, tplFn) ~ "` to " ~ T.stringof ~
         " is ambiguous:" ~ formatHits(hits));
-    static if (Args.length == 0)
-        return mixin("tplFn(" ~ hits[0].expr ~ ")");
-    else
-        return mixin("tplFn(" ~ hits[0].expr ~ ", " ~ forwardArgList!(argIsRef)() ~ ")");
+    static if (hits.length == 1)
+    {
+        static if (checkNulls)
+        {
+            enum string guard = nullGuardExpr!(T, hits[0].expr);
+            static if (guard.length > 0)
+            {
+                if (!mixin(guard))
+                    return false;
+            }
+            static if (Args.length == 0)
+                mixin("tplFn(" ~ hits[0].expr ~ ");");
+            else
+                mixin("tplFn(" ~ hits[0].expr ~ ", " ~ forwardArgList!(argIsRef)() ~ ");");
+            return true;
+        }
+        else
+        {
+            static if (Args.length == 0)
+                return mixin("tplFn(" ~ hits[0].expr ~ ")");
+            else
+                return mixin("tplFn(" ~ hits[0].expr ~ ", " ~ forwardArgList!(argIsRef)() ~ ")");
+        }
+    }
 }
 
 pragma(inline, true)
-private auto ref applyDispatch(alias fn, T, alias argIsRef, Args...)(auto ref T obj, auto ref Args args)
+private auto ref applyDispatch(alias fn, T, alias argIsRef, bool checkNulls, Args...)(auto ref T obj, auto ref Args args)
 {
     alias Ovs = OverloadsOf!fn;
     static if (Ovs.length == 1)
     {
         static if (isConcreteCallable!(Ovs[0]))
-            return invokeConcrete!(Ovs[0], T, argIsRef, Args)(obj, args);
+            return invokeConcrete!(Ovs[0], T, argIsRef, checkNulls, Args)(obj, args);
         else
-            return invokeTemplate!(Ovs[0], T, argIsRef, Args)(obj, args);
+            return invokeTemplate!(Ovs[0], T, argIsRef, checkNulls, Args)(obj, args);
     }
     else
     {
@@ -2121,11 +2776,14 @@ private auto ref applyDispatch(alias fn, T, alias argIsRef, Args...)(auto ref T 
             "multiple overloads of `" ~ __traits(identifier, fn) ~ "` match " ~ T.stringof ~
             " with extra argument types " ~ Args.stringof);
 
-        alias Chosen = Ovs[matchedIdx];
-        static if (isConcreteCallable!Chosen)
-            return invokeConcrete!(Chosen, T, argIsRef, Args)(obj, args);
-        else
-            return invokeTemplate!(Chosen, T, argIsRef, Args)(obj, args);
+        static if (matchedIdx >= 0)
+        {
+            alias Chosen = Ovs[matchedIdx];
+            static if (isConcreteCallable!Chosen)
+                return invokeConcrete!(Chosen, T, argIsRef, checkNulls, Args)(obj, args);
+            else
+                return invokeTemplate!(Chosen, T, argIsRef, checkNulls, Args)(obj, args);
+        }
     }
 }
 

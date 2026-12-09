@@ -968,11 +968,195 @@ void testVisibility()
     assert(sp.Extract!"pos" == Vec3(9, 9, 9));
 
     // Same-module private field:
-    // Because `extract` is instantiated inside `module extract`, normal dot-access
-    // rejects same-module `private` fields too (important documented D template-hygiene quirk!).
+    // Non-public/export fields are skipped by `RelIndex`, so they neither match nor shadow.
     SameModulePriv smp;
     assert(smp.Extract!"localPub" == 456);
+    static assert(!hasExtract!(SameModulePriv, "localSecret"));
     static assert(!__traits(compiles, smp.Extract!"localSecret"));
+
+    // Issue #1 Item 2: cross-module private fields must not hide or tie with public members
+    Vault v;
+    assert(v.Extract!"open" == 1);
+    assert(v.Extract!"peek"() == 7);
+    static assert(!hasExtract!(Vault, "secret"));
+    static assert(!__traits(compiles, v.Extract!"secret"));
+
+    Guarded g;
+    g.shown.open = 42;
+    assert(g.Extract!"open" == 42);
+    static assert(extractPath!(Guarded, "open") == ".shown.open");
+    assert(g.Extract!"peek"() == 7);
+    static assert(hasExtract!(Guarded, "open"));
+
+    PrivateAliasThis pat;
+    pat.shown.open = 88;
+    assert(pat.Extract!"open" == 88);
+    static assert(extractPath!(PrivateAliasThis, "open") == ".shown.open");
+}
+
+// ===========================================================================
+// 8b. Issue #1 Tests: Null-Safe `tryExtract`/`tryApply`, Callable Hint, Ptr Ranking
+// ===========================================================================
+
+struct DeepTag {}
+
+struct PtrInner
+{
+    int pad = 111;
+    @DeepTag int deep = 222;
+    int onlyInPtr = 333;
+}
+
+struct ViaPtr
+{
+    PtrInner* p;
+    int id = 10;
+}
+
+struct PtrLink
+{
+    PtrInner* leaf;
+}
+
+struct PtrHead
+{
+    PtrLink* link;
+}
+
+struct HoldsClass
+{
+    EntityDerived cls;
+    int tag = 5;
+}
+
+struct WrapVal
+{
+    int deep = 444;
+}
+
+struct TwoDeepWrap
+{
+    WrapVal wrap;
+}
+
+struct PtrTie
+{
+    PtrInner* p;
+    WrapVal w;
+}
+
+struct PtrBeatsTwoDeep
+{
+    PtrInner* p;
+    TwoDeepWrap td;
+}
+
+struct TwoPtrsTie
+{
+    PtrInner* a;
+    PtrInner* b;
+}
+
+struct WrapId
+{
+    int id = 999;
+}
+
+struct ClassTie
+{
+    EntityDerived c;
+    WrapId w;
+}
+
+float freeLenFn(Vec3 v) @safe pure nothrow @nogc { return v.x + v.y + v.z; }
+void bumpDeep(ref PtrInner inner, int delta) @safe pure nothrow @nogc { inner.deep += delta; }
+
+void testIssue1Behaviors()
+{
+    // --- Item 1: `tryExtract` & `tryApply` through null pointers / classes ---
+    ViaPtr vp; // vp.p is null
+    assert(vp.tryExtract!"deep" is null);
+    assert(vp.tryExtract!PtrInner is null);
+    assert(vp.tryExtract!(byUDA!DeepTag) is null);
+    // Asking for the pointer field itself returns a valid PtrInner** (non-null!)
+    auto pp = vp.tryExtract!"p";
+    assert(pp !is null && *pp is null);
+    // `tryApply` through a null pointer returns false safely instead of faulting
+    assert(!vp.tryApply!bumpDeep(5));
+
+    PtrInner inner;
+    vp.p = &inner;
+    auto q = vp.tryExtract!"deep";
+    assert(q !is null && *q == 222);
+    *q = 555;
+    assert(inner.deep == 555);
+    assert(vp.tryExtract!PtrInner is &inner);
+    auto uq = vp.tryExtract!(byUDA!DeepTag);
+    assert(uq !is null && *uq == 555);
+    assert(vp.tryApply!bumpDeep(10));
+    assert(inner.deep == 565);
+
+    // Const qualifier preservation on null-guarded `tryExtract`
+    const(ViaPtr) cvpNull;
+    static assert(is(typeof(cvpNull.tryExtract!"deep") == const(int)*));
+    assert(cvpNull.tryExtract!"deep" is null);
+    const(ViaPtr) cvpValid = ViaPtr(&inner, 10);
+    auto cq = cvpValid.tryExtract!"deep";
+    assert(cq !is null && *cq == 565);
+
+    // Top-level null pointer
+    ViaPtr* topNull = null;
+    assert(topNull.tryExtract!"id" is null);
+    assert(topNull.tryExtract!"deep" is null);
+    assert(topNull.tryExtract!ViaPtr is null);
+    assert(topNull.tryExtract!PtrInner is null);
+    ViaPtr* topValid = &vp;
+    assert(topValid.tryExtract!"deep" is &inner.deep);
+
+    // Chained null pointers (hop 1 null -> null; hop 1 valid & hop 2 null -> null; both valid -> non-null)
+    PtrHead n1;
+    assert(n1.tryExtract!"deep" is null);
+    PtrLink n2;
+    n1.link = &n2;
+    assert(n1.tryExtract!"deep" is null);
+    n2.leaf = &inner;
+    assert(n1.tryExtract!"deep" is &inner.deep);
+
+    // Null class field & top-level null class
+    HoldsClass hc; // hc.cls is null
+    assert(hc.tryExtract!"id" is null);
+    assert(hc.tryExtract!Transform is null);
+    hc.cls = new EntityDerived();
+    assert(hc.tryExtract!"id" !is null && *hc.tryExtract!"id" == 100);
+    assert(hc.tryExtract!Transform !is null);
+
+    EntityDerived nullCls = null;
+    assert(nullCls.tryExtract!"id" is null);
+    assert(nullCls.tryExtract!Transform is null);
+
+    // --- Item 4: Non-template free function rejected as predicate ---
+    static assert(!hasExtract!(Player, freeLenFn));
+    static assert(!__traits(compiles, Player.init.Extract!freeLenFn));
+
+    // --- Item 5: Pointer/class indirection ranks behind value-struct hops ---
+    PtrTie pt = PtrTie(&inner, WrapVal(444));
+    assert(pt.Extract!"deep" == 444);
+    static assert(extractPath!(PtrTie, "deep") == ".w.deep");
+    assert(pt.Extract!"onlyInPtr" == 333);
+    static assert(extractPath!(PtrTie, "onlyInPtr") == ".p.onlyInPtr");
+
+    // 1 pointer hop (depth 3) still beats 2 value-struct hops (depth 4)
+    PtrBeatsTwoDeep p2d = PtrBeatsTwoDeep(&inner, TwoDeepWrap(WrapVal(444)));
+    assert(p2d.Extract!"deep" == 565);
+    static assert(extractPath!(PtrBeatsTwoDeep, "deep") == ".p.deep");
+
+    // Two sibling pointers still tie (ambiguous)
+    static assert(!hasExtract!(TwoPtrsTie, "deep"));
+
+    // Class field (depth 3) ranks behind value-struct field (depth 2)
+    ClassTie ct = ClassTie(new EntityDerived(), WrapId(999));
+    assert(ct.Extract!"id" == 999);
+    static assert(extractPath!(ClassTie, "id") == ".w.id");
 }
 
 // ===========================================================================
@@ -1016,6 +1200,7 @@ void main()
     testTypeAndPredicates();
     testAdversarialCases();
     testVisibility();
+    testIssue1Behaviors();
 
     version (TestBitfields)
         testBitfields();

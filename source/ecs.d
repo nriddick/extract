@@ -390,16 +390,24 @@ if (is(Entity == struct))
         return col!(cast(size_t) found)();
     }
 
-    /// Reconstruct a full AoS `Entity` value from row `idx`.
-    Entity toStruct(size_t idx) const nothrow @nogc
+    /// Reconstruct a full AoS `Entity` value from row `idx` (qualifier-preserving via `inout`).
+    inout(Entity) toStruct(size_t idx) inout nothrow @nogc
     {
         assert(idx < _len, "SoA toStruct index out of bounds");
-        Entity e = void;
-        static foreach (c; 0 .. numCols)
-        {
-            e.tupleof[c] = mixin("_col_" ~ utoaCTFE(c))[idx];
-        }
-        return e;
+        enum string ctorArgs = () {
+            if (__ctfe)
+            {
+                string s;
+                foreach (c; 0 .. numCols)
+                {
+                    if (c > 0) s ~= ", ";
+                    s ~= "_col_" ~ utoaCTFE(c) ~ "[idx]";
+                }
+                return s;
+            }
+            return null;
+        }();
+        return mixin("inout(Entity)(" ~ ctorArgs ~ ")");
     }
 
     /// Lightweight row handle compatible with `Extract`, `tryExtract`, `Apply`, and `tryApply`.
@@ -425,7 +433,7 @@ if (is(Entity == struct))
             return _store.colPtr!c()[_idx];
         }
 
-        Entity toStruct() const nothrow @nogc
+        inout(Entity) toStruct() inout nothrow @nogc
         {
             return _store.toStruct(_idx);
         }
@@ -489,9 +497,9 @@ private ColSplit splitRowExpr(Entity)(string expr)
                 dot++;
             string firstName = afterObj[0 .. dot];
             string rest = (dot < afterObj.length) ? afterObj[dot .. $] : "";
-            static foreach (ci; 0 .. Entity.tupleof.length)
+            static foreach (ci, alias _ef; Entity.tupleof)
             {
-                if (__traits(identifier, Entity.tupleof[ci]) == firstName)
+                if (__traits(identifier, _ef) == firstName)
                     return ColSplit(cast(int) ci, rest, false);
             }
         }
@@ -909,17 +917,25 @@ if (is(Entity == struct) && W >= 1)
     pragma(inline, true)
     inout(Chunk)* chunksPtr() inout @safe pure nothrow @nogc { return _chunks; }
 
-    Entity toStruct(size_t idx) const nothrow @nogc
+    inout(Entity) toStruct(size_t idx) inout nothrow @nogc
     {
         assert(idx < _len, "ChunkedSoA toStruct index out of bounds");
         auto ch = &_chunks[idx / W];
         size_t lane = idx % W;
-        Entity e = void;
-        static foreach (c; 0 .. numCols)
-        {
-            e.tupleof[c] = mixin("ch._col_" ~ utoaCTFE(c))[lane];
-        }
-        return e;
+        enum string ctorArgs = () {
+            if (__ctfe)
+            {
+                string s;
+                foreach (c; 0 .. numCols)
+                {
+                    if (c > 0) s ~= ", ";
+                    s ~= "ch._col_" ~ utoaCTFE(c) ~ "[lane]";
+                }
+                return s;
+            }
+            return null;
+        }();
+        return mixin("inout(Entity)(" ~ ctorArgs ~ ")");
     }
 
     /// Lightweight row handle compatible with `Extract`, `tryExtract`, `Apply`, and `tryApply`.
@@ -945,14 +961,22 @@ if (is(Entity == struct) && W >= 1)
             return mixin("_chunk._col_" ~ utoaCTFE(c))[_lane];
         }
 
-        Entity toStruct() const nothrow @nogc
+        inout(Entity) toStruct() inout nothrow @nogc
         {
-            Entity e = void;
-            static foreach (c; 0 .. numCols)
-            {
-                e.tupleof[c] = mixin("_chunk._col_" ~ utoaCTFE(c))[_lane];
-            }
-            return e;
+            enum string ctorArgs = () {
+                if (__ctfe)
+                {
+                    string s;
+                    foreach (c; 0 .. numCols)
+                    {
+                        if (c > 0) s ~= ", ";
+                        s ~= "_chunk._col_" ~ utoaCTFE(c) ~ "[_lane]";
+                    }
+                    return s;
+                }
+                return null;
+            }();
+            return mixin("inout(Entity)(" ~ ctorArgs ~ ")");
         }
     }
 
@@ -1005,8 +1029,8 @@ private template isDirectFieldType(Entity, T)
     private static bool _check()
     {
         bool found = false;
-        static foreach (i; 0 .. Entity.tupleof.length)
-            static if (is(EcsUnqual!(typeof(Entity.tupleof[i])) == T))
+        static foreach (alias _ef; Entity.tupleof)
+            static if (is(EcsUnqual!(typeof(_ef)) == T))
                 found = true;
         return found;
     }
@@ -1061,13 +1085,13 @@ if (is(Entity == struct) && Systems.length <= 64)
 
             enum size_t nCols = Entity.tupleof.length;
             FieldUsage[nCols] usages;
-            static foreach (c; 0 .. nCols)
+            static foreach (c, alias _cf; Entity.tupleof)
             {
                 usages[c] = FieldUsage(
                     c,
-                    __traits(identifier, Entity.tupleof[c]),
-                    typeof(Entity.tupleof[c]).stringof,
-                    typeof(Entity.tupleof[c]).sizeof,
+                    __traits(identifier, _cf),
+                    typeof(_cf).stringof,
+                    typeof(_cf).sizeof,
                     0,
                     0
                 );

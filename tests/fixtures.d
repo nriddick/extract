@@ -96,6 +96,28 @@ struct ShadowedPrivate
     public Vec3 pos = Vec3(9, 9, 9);   // depth 0: .pos (wins over deeper private path!)
 }
 
+// Issue #1 Item 2: private fields must not shadow or cause ambiguity with public members
+struct Vault
+{
+    private int secret = 7;
+    int open = 1;
+    int peek() const @safe pure nothrow @nogc { return secret; }
+}
+
+struct Guarded
+{
+    private Vault locked;
+    Vault shown;
+    private int open = 5;
+}
+
+struct PrivateAliasThis
+{
+    private Vault _priv;
+    alias _priv this;
+    Vault shown;
+}
+
 // Class hierarchy with field shadowing
 class EntityBase
 {
